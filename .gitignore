@@ -1,0 +1,9 @@
+.DS_Store
+.build/
+.build-whisper/
+build/
+Vendor/lib/
+Vendor/include/
+Models/
+*.bin
+.swiftpm/
