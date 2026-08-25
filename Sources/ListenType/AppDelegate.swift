@@ -299,10 +299,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 do {
                     let cleaned = try await cleaner.clean(text)
                     log.info("cleaned, chars=\(cleaned.count)")
+                    trace("cleanup ok, raw=\(text.count)ch cleaned=\(cleaned.count)ch")
                     if !cleaned.isEmpty { text = cleaned }
                 } catch {
                     // Fall back to raw transcript on API failure.
                     log.warning("cleanup failed: \(error.localizedDescription)")
+                    trace("cleanup FAILED: \(error.localizedDescription)")
                     await MainActor.run {
                         self.hud.show(.error("ИИ-очистка недоступна, вставлен сырой текст"), autoHideAfter: 3)
                     }
