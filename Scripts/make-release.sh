@@ -12,7 +12,7 @@ APP="$ROOT/build/ListenType.app"
 cp "$MODEL" "$APP/Contents/Resources/ggml-small.bin"
 codesign --force --sign - --requirements '=designated => identifier ru.jcdesign.listentype.app' "$APP"
 
-VERSION="0.2.0"
+VERSION="0.3.0"
 ZIP="$ROOT/build/ListenType-$VERSION.zip"
 rm -f "$ZIP"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"

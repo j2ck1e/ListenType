@@ -38,8 +38,11 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
+            intro
+
             Section("Приложение") {
                 Toggle("Запускать при входе в macOS", isOn: $launchAtLogin)
+                    .tint(.green)
                     .onChange(of: launchAtLogin) { newValue in
                         do {
                             try LaunchAtLogin.set(newValue)
@@ -62,15 +65,27 @@ struct SettingsView: View {
                     Text("English").tag("en")
                     Text("Автоопределение").tag("auto")
                 }
+                Text("Распознавание работает локально на Mac. Интернет не нужен.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Section("Очистка текста (ИИ)") {
                 Toggle("Включить очистку речевого мусора", isOn: $settings.cleanupEnabled)
                     .disabled(!settings.hasAPIKey)
+                    .tint(.green)
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Api key:").foregroundStyle(.secondary)
-                    HStack(spacing: 8) {
+                    HStack {
+                        Text("API-ключ")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(showKey ? "Скрыть" : "Показать") { showKey.toggle() }
+                            .buttonStyle(.link)
+                            .frame(width: 64)
+                    }
+                    HStack(spacing: 0) {
                         Group {
                             if showKey {
                                 TextField("", text: $settings.apiKey)
@@ -79,29 +94,49 @@ struct SettingsView: View {
                             }
                         }
                         .textFieldStyle(.roundedBorder)
+                        .lineLimit(1)
+                        .clipped()
                         .frame(maxWidth: .infinity)
-
-                        Button(showKey ? "Скрыть" : "Показать") { showKey.toggle() }
-                            .buttonStyle(.link)
-                            .frame(width: 64, alignment: .trailing)
                     }
+                    .frame(maxWidth: .infinity)
                 }
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Модель:").foregroundStyle(.secondary)
-                    TextField("например, z-ai/glm-5.2:free", text: $settings.model)
-                        .textFieldStyle(.roundedBorder)
+                    Text("Модель (например, z-ai/glm-5.2:free)")
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 0) {
+                        TextField("", text: $settings.model)
+                            .textFieldStyle(.roundedBorder)
+                            .lineLimit(1)
+                            .clipped()
+                            .frame(maxWidth: .infinity)
+                    }
+                    .frame(maxWidth: .infinity)
                 }
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Сервер:").foregroundStyle(.secondary)
-                    TextField("https://openrouter.ai/api/v1", text: $settings.baseURL)
-                        .textFieldStyle(.roundedBorder)
+                    Text("Сервер (например, https://openrouter.ai/api/v1)")
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 0) {
+                        TextField("", text: $settings.baseURL)
+                            .textFieldStyle(.roundedBorder)
+                            .lineLimit(1)
+                            .clipped()
+                            .frame(maxWidth: .infinity)
+                    }
+                    .frame(maxWidth: .infinity)
                 }
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-                Text("Бесплатный ключ: console.groq.com/keys. Подойдёт любой OpenAI-совместимый сервер — поменяй «Сервер» и «Модель».")
+                Text("Подойдёт любой OpenAI-совместимый сервер.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
 
                 HStack {
@@ -145,10 +180,69 @@ struct SettingsView: View {
 
                 Text("Удерживай клавишу записи — идёт запись.\nОтпусти — текст вставится в активное приложение.")
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "waveform")
+                        .foregroundStyle(.orange)
+                        .frame(width: 18)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("ListenType")
+                            .font(.headline)
+                        Text("Диктовка без лишних окон.\nЛокальное распознавание, быстрый результат.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 3) {
+                        Text("Разработчик")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Link("JC Design", destination: URL(string: "https://github.com/j2ck1e/ListenType")!)
+                            .font(.caption)
+                        Text("Версия \(appVersion) · build \(buildNumber)")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .padding(.vertical, 4)
             }
         }
         .formStyle(.grouped)
-        .frame(width: 460, height: 480)
+        .frame(width: 500, height: 700)
+    }
+
+    private var intro: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Image(systemName: "waveform.and.mic")
+                    .font(.system(size: 28, weight: .medium))
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Говори. Отпускай. Готово.")
+                        .font(.title3.weight(.semibold))
+                    Text("Удерживай ⌥ Option, чтобы начать диктовку")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Text("ListenType распознаёт речь локально и вставляет чистый текст в активное приложение.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var appVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3.0"
+    }
+
+    private var buildNumber: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
     }
 
     private func checkConnection() {
