@@ -1,4 +1,5 @@
 import AppKit
+import ListenTypeCore
 
 let app = NSApplication.shared
 let delegate = AppDelegate()

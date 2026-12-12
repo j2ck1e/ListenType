@@ -1,10 +1,13 @@
 import Foundation
 import os.lock
+import os.log
 import WhisperC
 
 /// Local speech-to-text via whisper.cpp. Model is loaded once and reused.
 final class Transcriber {
     static let shared = Transcriber()
+
+    private let log = Logger(subsystem: "ru.jcdesign.listentype.app", category: "transcriber")
 
     private struct State {
         var context: OpaquePointer?
@@ -29,11 +32,16 @@ final class Transcriber {
             }
             state.context = ctx
             state.modelPath = path
+            log.info("Loaded model: \(URL(fileURLWithPath: path).lastPathComponent, privacy: .public)")
         }
     }
 
     var isLoaded: Bool {
         lock.withLock { $0.context != nil }
+    }
+
+    var loadedModelPath: String {
+        lock.withLock { $0.modelPath }
     }
 
     func transcribe(samples: [Float], language: String?) async throws -> String {
@@ -44,7 +52,7 @@ final class Transcriber {
     }
 
     private func transcribeSync(samples: [Float], language: String?) throws -> String {
-        trace("whisper: lang=\(language ?? "auto"), \(samples.count) samples")
+        log.info("whisper: lang=\(language ?? "auto", privacy: .public), samples=\(samples.count)")
         return try lock.withLock { state in
             guard let ctx = state.context else { throw TranscriberError.notLoaded }
             var params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY)
@@ -75,18 +83,18 @@ final class Transcriber {
             for i in 0..<n {
                 text += String(cString: whisper_full_get_segment_text(ctx, i))
             }
-            trace("whisper raw: \(text.prefix(120))")
+            log.debug("whisper raw output chars=\(text.count), text=\(text, privacy: .private)")
             return text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }
 
-    static func defaultModelURL() -> URL {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("ListenType/ggml-small.bin", isDirectory: false)
-        if FileManager.default.fileExists(atPath: support.path) { return support }
-        // Distribution builds ship the model inside the app bundle.
-        if let bundled = Bundle.main.url(forResource: "ggml-small", withExtension: "bin") { return bundled }
-        return support
+    /// Resolves URL for the selected model, falling back to any locally available model if needed.
+    static func resolveModelURL(preferred: WhisperModel) -> URL {
+        if let url = preferred.resolvedURL { return url }
+        for fallback in WhisperModel.allCases {
+            if let url = fallback.resolvedURL { return url }
+        }
+        return preferred.supportURL
     }
 }
 
@@ -98,7 +106,7 @@ enum TranscriberError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .notLoaded: return "Модель whisper не загружена"
-        case .modelLoad(let p): return "Не удалось загрузить модель: \(p)"
+        case .modelLoad(let p): return "Не удалось загрузить модель: \(URL(fileURLWithPath: p).lastPathComponent)"
         case .recognition(let code): return "Ошибка распознавания (код \(code))"
         }
     }

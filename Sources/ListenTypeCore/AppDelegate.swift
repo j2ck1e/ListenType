@@ -1,49 +1,53 @@
 import AppKit
-import SwiftUI
 import AVFoundation
+import Combine
 import os.log
+import SwiftUI
 
-let log = Logger(subsystem: "ru.jcdesign.listentype.app", category: "app")
-
-@inline(__always)
-func trace(_ msg: String) {
-    let path = "/tmp/listentype.log"
-    if !FileManager.default.fileExists(atPath: path) {
-        FileManager.default.createFile(atPath: path, contents: nil)
-    }
-    let line = "[\(Date().timeIntervalSince1970)] \(msg)\n"
-    if let fh = FileHandle(forWritingAtPath: path) {
-        fh.seekToEndOfFile()
-        fh.write(Data(line.utf8))
-        fh.closeFile()
-    }
-}
-
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     enum Phase {
         case idle, recording, processing
     }
 
+    private let log = Logger(subsystem: "ru.jcdesign.listentype.app", category: "app")
     private let hotKey = HotKeyManager()
     private let recorder = AudioRecorder()
     private let hud = HUDController()
     private let settings = SettingsStore.shared
+    private let history = HistoryStore(limit: 10)
+
     private var statusItem: NSStatusItem?
     private var settingsWindow: NSWindow?
     private var phase: Phase = .idle
     private var recordStartTime: Date?
-    private let permissionsMenuItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private var modelCancellable: AnyCancellable?
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        setupEditMenu()
+    private let hotkeyMenuItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let permissionsMenuItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let historyMenuItem = NSMenuItem(title: "История диктовок", action: nil, keyEquivalent: "")
+    private let retryModelMenuItem = NSMenuItem(title: "Загрузить модель повторно", action: #selector(retryModelLoad), keyEquivalent: "")
+
+    public override init() {
+        super.init()
+    }
+
+    public func applicationDidFinishLaunching(_ notification: Notification) {
         setupStatusItem()
         setupHotKey()
+        setupBindings()
         requestMicPermission()
-        Task.detached(priority: .utility) {
-            self.loadModelIfNeeded()
+
+        recorder.onLevel = { [weak self] level in
+            self?.hud.updateLevel(level)
         }
+
+        Task.detached(priority: .utility) { [weak self] in
+            await self?.loadModelInBackground()
+        }
+
         log.info("launched; accessibility=\(AXIsProcessTrusted())")
-        hud.show(.hint("ListenType: удерживай правый ⌥ и говори"), autoHideAfter: 3)
+        hud.show(.hint(startupHintText()), autoHideAfter: 3)
+
         if !Paster.canPaste() {
             if let warn = NSImage(systemSymbolName: "mic.badge.plus", accessibilityDescription: nil)?
                 .withSymbolConfiguration(.init(pointSize: 15, weight: .semibold)) {
@@ -57,47 +61,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Setup
 
-    /// Without a main Edit menu, ⌘C/⌘V/⌘Z never reach text fields in an accessory app.
-    private func setupEditMenu() {
-        let mainMenu = NSMenu()
-        let editItem = NSMenuItem()
-        let editMenu = NSMenu(title: "Правка")
-        editMenu.addItem(withTitle: "Отменить", action: Selector(("undo:")), keyEquivalent: "z")
-        let redoItem = editMenu.addItem(withTitle: "Повторить", action: Selector(("redo:")), keyEquivalent: "Z")
-        redoItem.keyEquivalentModifierMask = [.command, .shift]
-        editMenu.addItem(.separator())
-        editMenu.addItem(withTitle: "Вырезать", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "Копировать", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Вставить", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "Выделить всё", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
-        editItem.submenu = editMenu
-        mainMenu.addItem(editItem)
-        NSApp.mainMenu = mainMenu
-    }
-
     private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         applyTrayIcon(phase: .idle)
+
         let menu = NSMenu()
-        menu.addItem(withTitle: "Удерживай правый ⌥ Option — диктовка", action: nil, keyEquivalent: "")
+        menu.addItem(hotkeyMenuItem)
         menu.addItem(.separator())
         menu.addItem(permissionsMenuItem)
+
         let openPermMenuItem = NSMenuItem(title: "Открыть настройки разрешений…", action: #selector(openPermissions), keyEquivalent: "")
         openPermMenuItem.target = self
         menu.addItem(openPermMenuItem)
         menu.addItem(.separator())
 
+        historyMenuItem.submenu = NSMenu()
+        menu.addItem(historyMenuItem)
+
+        retryModelMenuItem.target = self
+        retryModelMenuItem.isHidden = true
+        menu.addItem(retryModelMenuItem)
+
         let settingsMenuItem = NSMenuItem(title: "Настройки…", action: #selector(openSettings), keyEquivalent: ",")
         settingsMenuItem.target = self
         menu.addItem(settingsMenuItem)
-
-        let modelMenuItem = NSMenuItem(title: "Перезагрузить модель", action: #selector(reloadModel), keyEquivalent: "")
-        modelMenuItem.target = self
-        menu.addItem(modelMenuItem)
-
-        let testMenuItem = NSMenuItem(title: "Тест записи (5 сек, не трогай ⌥)", action: #selector(testRecording), keyEquivalent: "")
-        testMenuItem.target = self
-        menu.addItem(testMenuItem)
 
         menu.addItem(.separator())
         let quitMenuItem = NSMenuItem(title: "Выйти из ListenType", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -107,10 +94,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem = item
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
+    public func menuNeedsUpdate(_ menu: NSMenu) {
         let ax = AXIsProcessTrusted()
         let mic = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         permissionsMenuItem.title = "Универсальный доступ: \(ax ? "✅" : "❌")   Микрофон: \(mic ? "✅" : "❌")"
+
+        switch settings.recordingMode {
+        case .hold:
+            hotkeyMenuItem.title = "Удерживай \(settings.hotkeyDisplayName) — диктовка"
+        case .toggle:
+            hotkeyMenuItem.title = "Нажми \(settings.hotkeyDisplayName) — старт/стоп"
+        }
+
+        retryModelMenuItem.isHidden = Transcriber.shared.isLoaded
+        rebuildHistoryMenu()
+    }
+
+    private func rebuildHistoryMenu() {
+        guard let sub = historyMenuItem.submenu else { return }
+        sub.removeAllItems()
+
+        if history.entries.isEmpty {
+            let empty = NSMenuItem(title: "Пока пусто", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            sub.addItem(empty)
+            return
+        }
+
+        for (index, entry) in history.entries.enumerated() {
+            let item = NSMenuItem(title: entry.preview, action: #selector(copyHistoryEntry(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = index
+            sub.addItem(item)
+        }
+        sub.addItem(.separator())
+        let clear = NSMenuItem(title: "Очистить историю", action: #selector(clearHistory), keyEquivalent: "")
+        clear.target = self
+        sub.addItem(clear)
+    }
+
+    @objc private func copyHistoryEntry(_ sender: NSMenuItem) {
+        guard sender.tag >= 0, sender.tag < history.entries.count else { return }
+        let entry = history.entries[sender.tag]
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(entry.text, forType: .string)
+        hud.show(.hint("Скопировано в буфер"), autoHideAfter: 1.5)
+    }
+
+    @objc private func clearHistory() {
+        history.clear()
     }
 
     @objc private func openPermissions() {
@@ -124,6 +157,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotKey.onEnd = { [weak self] in self?.stopRecording() }
         hotKey.onCancel = { [weak self] in self?.cancelRecording() }
         hotKey.start(settings: settings)
+    }
+
+    private func setupBindings() {
+        modelCancellable = settings.$selectedModel
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                Task.detached(priority: .userInitiated) { [weak self] in
+                    await self?.loadModelInBackground()
+                }
+            }
     }
 
     private func requestMicPermission() {
@@ -152,106 +196,92 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Pipeline
 
-    private func loadModelIfNeeded() {
+    private func loadModelInBackground() async {
+        let modelURL = await MainActor.run {
+            Transcriber.resolveModelURL(preferred: settings.selectedModel)
+        }
         do {
-            try Transcriber.shared.loadModel(path: Transcriber.defaultModelURL().path)
-            DispatchQueue.main.async { self.updateStatusIcon() }
+            try Transcriber.shared.loadModel(path: modelURL.path)
+            await MainActor.run { self.updateStatusIcon() }
         } catch {
-            DispatchQueue.main.async {
-                self.hud.show(.error("Модель не загружена: запусти Scripts/download-model.sh"), autoHideAfter: 10)
+            log.error("model load failed: \(error.localizedDescription, privacy: .public)")
+            await MainActor.run {
+                self.hud.show(.error("Модель не найдена — скачай её в Настройках"), autoHideAfter: 8)
             }
         }
     }
 
-    @objc private func reloadModel() {
+    @objc private func retryModelLoad() {
         hud.show(.processing)
-        Task.detached(priority: .userInitiated) {
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            let modelURL = await MainActor.run {
+                Transcriber.resolveModelURL(preferred: self.settings.selectedModel)
+            }
             do {
-                try Transcriber.shared.loadModel(path: Transcriber.defaultModelURL().path)
+                try Transcriber.shared.loadModel(path: modelURL.path)
                 await MainActor.run { self.hud.show(.done, autoHideAfter: 1.5) }
             } catch {
-                await MainActor.run { self.hud.show(.error("\(error.localizedDescription)"), autoHideAfter: 5) }
-            }
-        }
-    }
-
-    /// Full pipeline test without the hotkey: records 5s, transcribes, cleans, pastes.
-    @objc private func testRecording() {
-        trace("TEST: begin")
-        hud.show(.recording)
-        phase = .processing
-        updateStatusIcon()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [self] in
-            do {
-                try recorder.start()
-                trace("TEST: engine started")
-            } catch {
-                trace("TEST: engine failed: \(error)")
-                hud.show(.error("Микрофон недоступен"), autoHideAfter: 4)
-                phase = .idle
-                return
-            }
-            // engine needs a moment to deliver first buffers
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5 + 3.5) { [self] in
-                let samples = recorder.stop()
-                trace("TEST: stopped, samples=\(samples.count)")
-                phase = .idle
-                updateStatusIcon()
-                guard samples.count >= 3200 else {
-                    hud.show(.hint("Микрофон не записал звук (\(samples.count) сэмплов). Проверь устройство ввода."), autoHideAfter: 6)
-                    return
-                }
-                hud.show(.processing)
-                Task.detached { await self.process(samples: samples, skip: false) }
+                await MainActor.run { self.hud.show(.error(error.localizedDescription), autoHideAfter: 5) }
             }
         }
     }
 
     private func startRecording() {
-        trace("startRecording enter")
-        log.info("startRecording, phase=\(String(describing: self.phase)), ax=\(AXIsProcessTrusted()), modelLoaded=\(Transcriber.shared.isLoaded)")
-        guard phase == .idle else { trace("guard phase failed"); return }
+        log.info("startRecording, phase=\(String(describing: self.phase), privacy: .public), ax=\(AXIsProcessTrusted()), modelLoaded=\(Transcriber.shared.isLoaded)")
+        guard phase == .idle else {
+            hotKey.resetRecordingState()
+            return
+        }
         guard Paster.canPaste() else {
-            trace("guard AX failed")
+            hotKey.resetRecordingState()
             hud.show(.error("Нужно разрешение «Универсальный доступ»"), autoHideAfter: 4)
             return
         }
         guard Transcriber.shared.isLoaded else {
-            trace("guard model failed")
+            hotKey.resetRecordingState()
             hud.show(.error("Модель ещё загружается…"), autoHideAfter: 3)
-            loadModelIfNeeded()
+            Task.detached(priority: .userInitiated) { [weak self] in
+                await self?.loadModelInBackground()
+            }
             return
         }
-        trace("all guards passed, starting engine")
+
         do {
-            try recorder.start()
-            trace("recorder started ok")
+            try recorder.start(deviceUID: settings.selectedMicUID)
             recordStartTime = Date()
             phase = .recording
-            hud.show(.recording)
+            if settings.soundFeedbackEnabled {
+                NSSound(named: "Tink")?.play()
+            }
+            hud.show(.recording(hint: recordingHintText()))
             updateStatusIcon()
         } catch {
-            trace("recorder.start threw: \(error)")
-            log.error("recorder.start failed: \(error.localizedDescription)")
+            hotKey.resetRecordingState()
+            log.error("recorder.start failed: \(error.localizedDescription, privacy: .public)")
             hud.show(.error("Микрофон недоступен"), autoHideAfter: 4)
         }
     }
 
     private func stopRecording() {
-        trace("stopRecording enter")
-        guard phase == .recording else { trace("stopRecording guard failed"); return }
+        guard phase == .recording else { return }
         phase = .processing
+        if settings.soundFeedbackEnabled {
+            NSSound(named: "Pop")?.play()
+        }
         hud.show(.processing)
         updateStatusIcon()
 
         let samples = recorder.stop()
         let held = recordStartTime.map { Date().timeIntervalSince($0) } ?? 0
-        trace("stopped: held=\(held)s samples=\(samples.count)")
         log.info("stopped, held=\(held, format: .fixed(precision: 2))s samples=\(samples.count) (\(String(format: "%.1f", Double(samples.count)/16000.0))s audio)")
         let skip = held < 0.35 || samples.count < 3200
 
+        let language = settings.language
+        let postProcess = settings.postProcessingEnabled
+
         Task.detached(priority: .userInitiated) { [weak self] in
-            await self?.process(samples: samples, skip: skip)
+            await self?.process(samples: samples, skip: skip, language: language, postProcess: postProcess)
         }
     }
 
@@ -263,67 +293,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateStatusIcon()
     }
 
-    private func process(samples: [Float], skip: Bool) async {
+    private func process(samples: [Float], skip: Bool, language: String, postProcess: Bool) async {
         defer {
-            DispatchQueue.main.async {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
                 self.phase = .idle
                 self.updateStatusIcon()
             }
         }
+
         guard !skip else {
             log.info("skipped (too short)")
-            await MainActor.run { self.hud.show(.hint("Слишком коротко — зажми ⌥ и говори подольше"), autoHideAfter: 2) }
+            await MainActor.run {
+                let msg = self.settings.recordingMode == .hold
+                    ? "Слишком коротко — зажми \(self.settings.shortHotkeyName) и говори подольше"
+                    : "Слишком коротко — речь не распознана"
+                self.hud.show(.hint(msg), autoHideAfter: 2)
+            }
             return
         }
 
         do {
-            trace("transcribe begin (\(samples.count) samples)")
             let t0 = Date()
-            var text = try await Transcriber.shared.transcribe(samples: samples, language: settings.language)
-            trace("transcribe done, chars=\(text.count), took \(Date().timeIntervalSince(t0))s")
+            var text = try await Transcriber.shared.transcribe(samples: samples, language: language)
             log.info("transcribed in \(Date().timeIntervalSince(t0), format: .fixed(precision: 1))s, chars=\(text.count)")
+
+            if postProcess {
+                text = TextPostProcessor.clean(text)
+            }
+
             guard !text.isEmpty else {
                 await MainActor.run { self.hud.show(.hint("Речь не распознана"), autoHideAfter: 2) }
                 return
             }
 
-            trace("cleanup: enabled=\(settings.cleanupEnabled) hasKey=\(settings.hasAPIKey)")
-            if settings.cleanupEnabled && settings.hasAPIKey,
-               let serverURL = URL(string: settings.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
-               serverURL.scheme == "http" || serverURL.scheme == "https" {
-                let cleaner = TextCleaner(
-                    apiKey: settings.apiKey,
-                    baseURL: serverURL,
-                    model: settings.model
-                )
-                do {
-                    let cleaned = try await cleaner.clean(text)
-                    log.info("cleaned, chars=\(cleaned.count)")
-                    trace("cleanup ok, raw=\(text.count)ch cleaned=\(cleaned.count)ch")
-                    if !cleaned.isEmpty { text = cleaned }
-                } catch {
-                    // Fall back to raw transcript on API failure.
-                    log.warning("cleanup failed: \(error.localizedDescription)")
-                    trace("cleanup FAILED: \(error.localizedDescription)")
-                    await MainActor.run {
-                        self.hud.show(.error("ИИ-очистка недоступна, вставлен сырой текст"), autoHideAfter: 3)
-                    }
-                    try? await Task.sleep(nanoseconds: 500_000_000)
-                }
-            }
-
-            let final = text
+            let finalText = text
             await MainActor.run {
-                Paster.paste(final)
-                trace("pasted, chars=\(final.count)")
-                log.info("pasted, chars=\(final.count)")
+                self.history.add(finalText)
+                Paster.paste(finalText)
+                self.log.info("pasted, chars=\(finalText.count)")
                 self.hud.show(.done, autoHideAfter: 1)
             }
         } catch {
-            log.error("pipeline error: \(error.localizedDescription)")
+            log.error("pipeline error: \(error.localizedDescription, privacy: .public)")
             await MainActor.run {
                 self.hud.show(.error(error.localizedDescription), autoHideAfter: 4)
             }
+        }
+    }
+
+    private func startupHintText() -> String {
+        switch settings.recordingMode {
+        case .hold: return "ListenType: удерживай \(settings.shortHotkeyName) и говори"
+        case .toggle: return "ListenType: нажми \(settings.shortHotkeyName) для записи"
+        }
+    }
+
+    private func recordingHintText() -> String {
+        switch settings.recordingMode {
+        case .hold: return "\(settings.shortHotkeyName) отпустить"
+        case .toggle: return "\(settings.shortHotkeyName) стоп · Esc отмена"
         }
     }
 
@@ -331,12 +360,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         applyTrayIcon(phase: phase)
     }
 
-    /// Menu bar icon: monochrome outline mic template (adapts to menu bar theme),
+    /// Menu bar icon: monochrome outline mic+waveform template (adapts to menu bar theme),
     /// tinted red/orange during recording/processing.
     private func applyTrayIcon(phase: Phase) {
         guard let button = statusItem?.button else { return }
-        let symbolName = phase == .processing ? "waveform" : "mic"
-        guard var image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "ListenType")?
+        let symbolName = "waveform.and.mic"
+        guard let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "ListenType")?
             .withSymbolConfiguration(.init(pointSize: 15, weight: .semibold)) else { return }
 
         switch phase {
@@ -363,7 +392,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 500, height: 700),
+            contentRect: NSRect(x: 0, y: 0, width: 500, height: 640),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false

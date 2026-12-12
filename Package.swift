@@ -16,6 +16,8 @@ var linkFlags: [LinkerSetting] = [
         whisperArchive("libggml-metal.a"),
     ]),
     .linkedFramework("Accelerate"),
+    .linkedFramework("CoreAudio"),
+    .linkedFramework("AudioToolbox"),
     .linkedFramework("Metal"),
     .linkedFramework("Foundation"),
     .linkedLibrary("c++"),
@@ -25,14 +27,26 @@ let package = Package(
     name: "ListenType",
     platforms: [.macOS(.v13)],
     targets: [
+        .systemLibrary(
+            name: "WhisperC",
+            path: "Vendor/include"
+        ),
+        .target(
+            name: "ListenTypeCore",
+            dependencies: ["WhisperC"],
+            path: "Sources/ListenTypeCore",
+            linkerSettings: linkFlags
+        ),
         .executableTarget(
             name: "ListenType",
-            path: "Sources/ListenType",
-            exclude: [],
-            cSettings: [.headerSearchPath("../../Vendor/include")],
-            cxxSettings: [.headerSearchPath("../../Vendor/include")],
-            linkerSettings: linkFlags
-        )
+            dependencies: ["ListenTypeCore"],
+            path: "Sources/ListenType"
+        ),
+        .testTarget(
+            name: "ListenTypeTests",
+            dependencies: ["ListenTypeCore"],
+            path: "Tests/ListenTypeTests"
+        ),
     ],
     swiftLanguageModes: [.v5]
 )

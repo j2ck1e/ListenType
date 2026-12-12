@@ -21,7 +21,7 @@ func renderIcon(_ side: CGFloat) -> NSImage {
     gradient.draw(in: bg, angle: -90)
 
     // White outline mic glyph (SF Symbol mic ≈ Material Design mic geometry).
-    let symbol = NSImage(systemSymbolName: "mic", accessibilityDescription: "mic")!
+    let symbol = NSImage(systemSymbolName: "waveform.and.mic", accessibilityDescription: "mic")!
         .withSymbolConfiguration(.init(pointSize: side * 0.42, weight: .bold))!
     let tinted = symbol.tinted(.white)
     let glyphSide = side * 0.62

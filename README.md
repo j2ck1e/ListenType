@@ -1,16 +1,18 @@
 # ListenType
 
-Диктовка для macOS: удерживаешь горячую клавишу — говоришь — отпускаешь — чистый текст вставляется в активное приложение.
+Диктовка для macOS: удерживаешь или нажимаешь горячую клавишу — говоришь — чистый текст вставляется в активное приложение.
 
-Распознавание речи работает **локально** (whisper.cpp + Metal), интернет нужен только для ИИ-очистки текста.
+Распознавание речи работает **полностью локально и офлайн** (whisper.cpp + Metal), интернет нужен только для однократного скачивания выбранной модели Whisper.
 
 ## Возможности
 
-- **Hold-to-talk**: удерживай правый ⌥ Option, говори, отпусти — текст вставлен
+- **Hold-to-talk и Toggle**: удерживай ⌥ Option для записи или переключись в режим «нажал — говоришь — нажал»
 - **Локальное распознавание**: whisper.cpp v1.9.3, Metal GPU, приватно и офлайн (~0.4 сек на 3 сек речи)
-- **ИИ-очистка**: убирает «эээ», «ну», «короче», пустые вводные, расставляет пунктуацию. Любой OpenAI-совместимый сервер: Groq, OpenRouter, локальный Ollama
+- **Выбор модели**: `tiny`, `base`, `small`, `medium`, `large-v3-turbo-q5_0` — скачивание и переключение прямо из настроек
+- **Локальная постобработка**: автоматическая очистка непроизнесённых тегов Whisper (`[музыка]`, `(аплодисменты)`) и лишних пробелов
+- **Выбор микрофона и HUD**: индикатор уровня звука во время записи, история последних 10 диктовок в меню-баре
 - **Вставка куда угодно**: буфер обмена + синтетический ⌘V в активное приложение, буфер восстанавливается
-- **Настройки**: язык распознавания (ru/en/auto), сервер и модель очистки, сторона ⌥, автозапуск при входе
+- **Настройки**: язык распознавания (ru/en/auto), модель Whisper, микрофон, сторона ⌥, режим записи, звуковой сигнал, автозапуск при входе
 
 ## Установка
 
@@ -22,24 +24,15 @@
 3. Выдай разрешения:
    - **Универсальный доступ** — для вставки текста (Системные настройки → Конфиденциальность)
    - **Микрофон**
-4. В настройках (иконка микрофона в меню баре → Настройки…) укажи ключ провайдера для ИИ-очистки:
-   - [Groq](https://console.groq.com/keys) — бесплатно и быстро (не работает из некоторых регионов)
-   - [OpenRouter](https://openrouter.ai/keys) — есть бесплатные модели (`z-ai/glm-5.2:free`, `google/gemma-4-31b-it:free`)
-   - Локальный [Ollama](https://ollama.com) — без интернета: сервер `http://localhost:11434/v1`, модель `gemma3:4b`, ключ любой непустой
-5. Жми «Проверить подключение» до ✅
-
-Без настроенной очистки всё работает: вставляется сырой текст с паразитами.
 
 ## Сборка из исходников
 
-Требуется macOS 13+, Xcode 15+ (Swift 6), CMake, модель whisper:
+Требуется macOS 13+, Xcode 15+ (Swift 6), модель whisper (статические библиотеки `Vendor/lib` уже включены в репозиторий):
 
 ```bash
 git clone --recurse-submodules https://github.com/j2ck1e/ListenType.git
 cd ListenType
-brew install cmake
-./Scripts/download-model.sh small        # ~481МБ → ~/Library/Application Support/ListenType/
-./Scripts/build-whisper.sh               # статические либы whisper.cpp + Metal
+./Scripts/download-model.sh small        # или скачай модель прямо из окна Настроек
 swift build && ./Scripts/make-app.sh     # debug / .app бандл
 ./Scripts/make-release.sh                # дистрибутивный zip с моделью внутри
 ```
@@ -48,20 +41,25 @@ swift build && ./Scripts/make-app.sh     # debug / .app бандл
 
 ```
 Sources/ListenType/
-  AppDelegate.swift    — пайплайн idle→recording→transcribe→clean→paste
-  HotKeyManager.swift  — глобальный монитор клавиш (различает левый/правый ⌥ по keyCode)
-  AudioRecorder.swift  — AVAudioEngine tap (нативный формат) + ресемплинг в 16 кГц моно
-  Transcriber.swift    — whisper.cpp C API, модель грузится один раз
-  TextCleaner.swift    — OpenAI-совместимый chat/completions
-  Paster.swift         — clipboard + CGEvent ⌘V, восстановление буфера
-  HUDController.swift  — плашка статуса сверху экрана
-  SettingsStore.swift  — UserDefaults + Keychain
+  main.swift                 — точка входа (NSApplication accessory)
+Sources/ListenTypeCore/
+  AppDelegate.swift          — пайплайн idle→recording→transcribe→paste и меню-бар
+  HotKeyManager.swift        — глобальный монитор клавиш (hold-to-talk и toggle, левый/правый ⌥)
+  AudioRecorder.swift        — AVAudioEngine tap + выбор микрофона + downmix и ресемплинг в 16 кГц моно
+  Transcriber.swift          — whisper.cpp C API, модель грузится один раз
+  WhisperModel.swift         — каталог моделей Whisper и загрузчик с прогрессом
+  TextPostProcessor.swift    — локальная rule-based очистка артефактов и пробелов
+  HistoryStore.swift         — история последних 10 диктовок в памяти
+  Paster.swift               — clipboard + CGEvent ⌘V, восстановление буфера
+  HUDController.swift        — плашка статуса сверху экрана с индикатором уровня звука
+  SettingsStore.swift        — UserDefaults
+  SettingsView.swift         — окно настроек на SwiftUI
+Tests/ListenTypeTests/       — unit-тесты (аудио, постобработка, история, горячая клавиша)
 Scripts/
-  build-whisper.sh     — cmake: libwhisper/libggml статически, Metal зашит внутрь
-  download-model.sh    — модели tiny/base/small/medium из HuggingFace
-  make-app.sh          — сборка ListenType.app, ad-hoc подпись со стабильным DR
-  make-release.sh      — zip для релиза, модель упакована внутрь бандла
-Vendor/whisper.cpp     — submodule (v1.9.3)
+  download-model.sh          — модели tiny/base/small/medium/large-v3-turbo-q5_0 из HuggingFace
+  make-app.sh                — сборка ListenType.app, ad-hoc подпись со стабильным DR
+  make-release.sh            — zip для релиза, модель упакована внутрь бандла
+Vendor/whisper.cpp           — submodule (v1.9.3)
 ```
 
 Приложение accessory-типа (`LSUIElement`), не имеет Dock-иконки. Подпись ad-hoc со стабильной designated requirement — TCC-права переживают пересборки.

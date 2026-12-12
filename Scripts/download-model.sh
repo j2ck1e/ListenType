@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-# Usage: ./Scripts/download-model.sh [tiny|base|small|medium]  (default: small)
+# Usage: ./Scripts/download-model.sh [tiny|base|small|medium|large-v3-turbo-q5_0]  (default: small)
 MODEL="${1:-small}"
 DEST="$HOME/Library/Application Support/ListenType"
 URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-${MODEL}.bin"
