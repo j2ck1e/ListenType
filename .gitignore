@@ -7,3 +7,4 @@ Vendor/include/
 Models/
 *.bin
 .swiftpm/
+Vendor/whisper.cpp
