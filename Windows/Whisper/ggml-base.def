@@ -1,0 +1,3 @@
+LIBRARY ggml-base.dll
+EXPORTS
+  ggml_backend_dev_description

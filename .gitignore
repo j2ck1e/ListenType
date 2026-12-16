@@ -8,3 +8,5 @@ Models/
 *.bin
 .swiftpm/
 Vendor/whisper.cpp
+/Windows/bin/
+/Windows/obj/

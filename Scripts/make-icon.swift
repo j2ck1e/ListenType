@@ -74,3 +74,64 @@ for (px, name) in sizes {
     writePNG(master, pixels: px, path: "\(iconsetDir)/\(name)")
 }
 print("iconset written to \(iconsetDir)")
+
+if CommandLine.arguments.contains("--windows") {
+    let assets = URL(fileURLWithPath: outDir).appendingPathComponent("WindowsIcons", isDirectory: true)
+    try FileManager.default.createDirectory(at: assets, withIntermediateDirectories: true)
+
+    func writeICO(sizes: [Int], name: String, pngData: (Int) throws -> Data) throws {
+        var directory = Data()
+        func put<T: FixedWidthInteger>(_ number: T) {
+            var littleEndian = number.littleEndian
+            withUnsafeBytes(of: &littleEndian) { directory.append(contentsOf: $0) }
+        }
+        put(UInt16(0))
+        put(UInt16(1))
+        put(UInt16(sizes.count))
+        var images = Data()
+        for size in sizes {
+            let png = try pngData(size)
+            put(UInt8(truncatingIfNeeded: size))
+            put(UInt8(truncatingIfNeeded: size))
+            put(UInt8(0))
+            put(UInt8(0))
+            put(UInt16(1))
+            put(UInt16(32))
+            put(UInt32(png.count))
+            put(UInt32(6 + sizes.count * 16 + images.count))
+            images.append(png)
+        }
+        directory.append(images)
+        try directory.write(to: assets.appendingPathComponent(name + ".ico"))
+    }
+
+    let appPNGs = [16: "icon_16x16.png", 32: "icon_32x32.png", 64: "icon_32x32@2x.png",
+                   128: "icon_128x128.png", 256: "icon_256x256.png"]
+    try writeICO(sizes: appPNGs.keys.sorted(), name: "ListenType") { size in
+        try Data(contentsOf: URL(fileURLWithPath: iconsetDir).appendingPathComponent(appPNGs[size]!))
+    }
+
+    let trayColors: [(String, NSColor)] = [("TrayLight", .black), ("TrayDark", .white),
+                                         ("TrayRecording", .systemRed), ("TrayProcessing", .systemOrange)]
+    for (name, color) in trayColors {
+        try writeICO(sizes: [16, 20, 24, 32, 40, 48, 64], name: name) { size in
+            let side = CGFloat(size)
+            let image = NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
+                let symbol = NSImage(systemSymbolName: "waveform.and.mic", accessibilityDescription: "ListenType")!
+                    .withSymbolConfiguration(.init(pointSize: side * 15 / 16, weight: .semibold))!
+                    .tinted(color)
+                let factor = min((side - 2) / symbol.size.width, (side - 2) / symbol.size.height)
+                let width = symbol.size.width * factor
+                let height = symbol.size.height * factor
+                symbol.draw(in: NSRect(x: rect.midX - width / 2, y: rect.midY - height / 2,
+                                      width: width, height: height))
+                return true
+            }
+            let png = assets.appendingPathComponent("\(name)-\(size).png")
+            writePNG(image, pixels: size, path: png.path)
+            let data = try Data(contentsOf: png)
+            try FileManager.default.removeItem(at: png)
+            return data
+        }
+    }
+}

@@ -1,0 +1,109 @@
+param(
+    [switch]$CpuOnly,
+    [string]$MingwBin
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$build = Join-Path $root 'build'
+$cache = Join-Path $build 'whisper-downloads'
+$zipName = if ($CpuOnly) { 'ListenType-windows-x64.zip' } else { 'ListenType-windows-x64-cuda.zip' }
+$zip = Join-Path $build $zipName
+$temp = Join-Path ([System.IO.Path]::GetTempPath()) ("ListenType-" + [guid]::NewGuid())
+$source = Join-Path $PSScriptRoot 'Whisper'
+$vendor = Join-Path $root 'Vendor/whisper.cpp'
+$upstream = 'https://github.com/ggml-org/whisper.cpp/releases/download/b4938'
+$nvidia = 'https://developer.download.nvidia.com/compute/cuda/redist'
+New-Item -ItemType Directory -Force -Path $temp, $cache | Out-Null
+
+function Get-VerifiedArchive($Uri, $Hash) {
+    $target = Join-Path $cache ($Uri -split '/')[-1]
+    if (!(Test-Path $target) -or (Get-FileHash $target).Hash -ne $Hash) {
+        $download = Join-Path $temp (Split-Path -Leaf $target)
+        Write-Host "Downloading $(Split-Path -Leaf $target)"
+        Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $download
+        if ((Get-FileHash $download).Hash -ne $Hash) {
+            throw "Checksum mismatch for $Uri"
+        }
+        Move-Item -Force $download -Destination $target
+    }
+    return $target
+}
+
+function Expand-ArchiveFiles($Archive, $Entries) {
+    $reader = [System.IO.Compression.ZipFile]::OpenRead($Archive)
+    try {
+        foreach ($entry in $reader.Entries) {
+            foreach ($pattern in $Entries.Keys) {
+                if ($entry.FullName -like $pattern) {
+                    $name = if ($Entries[$pattern]) { $Entries[$pattern] } else { $entry.Name }
+                    $output = Join-Path $engine $name
+                    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $output) | Out-Null
+                    [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $output, $true)
+                    break
+                }
+            }
+        }
+    }
+    finally { $reader.Dispose() }
+}
+
+try {
+    $publish = Join-Path $temp 'ListenType'
+    $engine = Join-Path $publish 'whisper'
+    New-Item -ItemType Directory -Path $engine | Out-Null
+    dotnet publish (Join-Path $PSScriptRoot 'ListenType.csproj') -c Release -r win-x64 --self-contained -o $publish
+    if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed ($LASTEXITCODE)" }
+
+    $ggmlHeader = Join-Path $vendor 'ggml/include'
+    $whisperHeader = Join-Path $vendor 'include'
+    $nativeApp = Join-Path $engine 'listentype-whisper.exe'
+    $nativeSource = Join-Path $source 'worker.cpp'
+    if ($MingwBin) {
+        $dlltool = Join-Path $MingwBin 'x86_64-w64-mingw32-dlltool'
+        $compiler = Join-Path $MingwBin 'x86_64-w64-mingw32-clang++'
+        foreach ($library in 'ggml', 'ggml-base', 'whisper') {
+            & $dlltool -d (Join-Path $source "$library.def") -l (Join-Path $temp "$library.lib")
+            if ($LASTEXITCODE -ne 0) { throw "dlltool failed ($LASTEXITCODE)" }
+        }
+        & $compiler -O2 -std=c++17 -static -municode "-I$whisperHeader" "-I$ggmlHeader" $nativeSource (Join-Path $temp 'ggml.lib') (Join-Path $temp 'ggml-base.lib') (Join-Path $temp 'whisper.lib') -o $nativeApp
+        if ($LASTEXITCODE -ne 0) { throw "clang++ failed ($LASTEXITCODE)" }
+    }
+    else {
+        foreach ($library in 'ggml', 'ggml-base', 'whisper') {
+            lib.exe /nologo /machine:x64 "/def:$(Join-Path $source "$library.def")" "/out:$(Join-Path $temp "$library.lib")"
+            if ($LASTEXITCODE -ne 0) { throw "lib.exe failed ($LASTEXITCODE)" }
+        }
+        cl.exe /nologo /O2 /EHsc /MT /std:c++17 "/I$whisperHeader" "/I$ggmlHeader" "/Fo:$(Join-Path $temp 'worker.obj')" "/Fe:$nativeApp" $nativeSource (Join-Path $temp 'ggml.lib') (Join-Path $temp 'ggml-base.lib') (Join-Path $temp 'whisper.lib')
+        if ($LASTEXITCODE -ne 0) { throw "cl.exe failed ($LASTEXITCODE)" }
+    }
+
+    $cpu = Get-VerifiedArchive "$upstream/whisper-bin-x64.zip" 'c2a4b60edb11f7e11a9191ffb50929535527d4d91c9903dbe3e554583bbbc63d'
+    Expand-ArchiveFiles $cpu @{ 'Release/whisper.dll' = ''; 'Release/ggml*.dll' = '' }
+
+    if (!$CpuOnly) {
+        $cuda = Get-VerifiedArchive "$upstream/whisper-cublas-12.4.0-bin-x64.zip" 'c1b17166e1e31a91cc8e9c1f910d3785e3ce757bb2958bf9dce13fdb4880005f'
+        Expand-ArchiveFiles $cuda @{ 'Release/ggml-cuda.dll' = 'cuda/ggml-cuda.dll' }
+
+        # Use Blackwell-aware runtime libraries with the upstream backend's forward-compatible PTX.
+        $cublas = Get-VerifiedArchive "$nvidia/libcublas/windows-x86_64/libcublas-windows-x86_64-12.8.4.1-archive.zip" '57a470112cec7e112c95253dde8b3c7184d795dbd92b0bde77a4cb7f8c94c8aa'
+        Expand-ArchiveFiles $cublas @{ '*/bin/cublas*64_12.dll' = ''; '*/LICENSE' = 'NVIDIA-cuBLAS-LICENSE.txt' }
+        $runtime = Get-VerifiedArchive "$nvidia/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.8.90-archive.zip" '4a39058fd8519444a81cfc7ae055d136f48d1a31ffa41ae255b35b2edd61e13b'
+        Expand-ArchiveFiles $runtime @{ '*/bin/cudart64_12.dll' = ''; '*/LICENSE' = 'NVIDIA-CUDA-LICENSE.txt' }
+        foreach ($file in 'cuda/ggml-cuda.dll', 'cublas64_12.dll', 'cublasLt64_12.dll', 'cudart64_12.dll') {
+            if (!(Test-Path (Join-Path $engine $file))) { throw "Missing CUDA module $file" }
+        }
+    }
+
+    Copy-Item (Join-Path $vendor 'LICENSE') -Destination (Join-Path $engine 'LICENSE')
+    Copy-Item (Join-Path $root 'LICENSE') -Destination $publish
+    Copy-Item (Join-Path $PSScriptRoot 'README.md'), (Join-Path $PSScriptRoot 'NAudio-LICENSE.txt') -Destination $publish
+    $stagedZip = Join-Path $temp $zipName
+    Write-Host "Creating $zipName"
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($publish, $stagedZip, [System.IO.Compression.CompressionLevel]::Fastest, $true)
+    Move-Item -Force $stagedZip -Destination $zip
+    Write-Output $zip
+}
+finally {
+    Remove-Item -LiteralPath $temp -Recurse -Force
+}
