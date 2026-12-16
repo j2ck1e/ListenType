@@ -39,34 +39,44 @@ internal sealed class ListenTypeWindow : Form
     private readonly CheckBox sound = new() { Text = "Звуковой сигнал", AutoSize = true };
     private readonly CheckBox startup = new() { Text = "Запускать при входе в Windows", AutoSize = true };
     private readonly Button download = new() { Text = "Скачать модель", AutoSize = true };
+    private readonly ProgressBar downloadProgress = ProgressIndicator();
     private readonly Label status = new() { AutoSize = true, MaximumSize = new Size(480, 0) };
     private readonly NotifyIcon tray;
     private readonly Icon trayLight = LoadIcon("TrayLight");
     private readonly Icon trayDark = LoadIcon("TrayDark");
     private readonly Icon trayRecording = LoadIcon("TrayRecording");
     private readonly Icon trayProcessing = LoadIcon("TrayProcessing");
-    private readonly Label backend = new() { AutoSize = true, Text = "Модель не загружена" };
+    private readonly Label modelLoad = new() { AutoSize = true, Text = "Модель не загружена" };
+    private readonly ProgressBar modelLoadProgress = ProgressIndicator(ProgressBarStyle.Continuous);
+    private readonly Label backend = new() { AutoSize = true, Text = "—" };
+    private readonly ProgressBar backendProgress = ProgressIndicator();
     private readonly WhisperSession engine = new();
     private Task preparation = Task.CompletedTask;
     private CancellationTokenSource? preparationCancellation;
+    private string? preparationMessage;
     private readonly ToolStripMenuItem history = new("Последние диктовки");
     private readonly Queue<string> recent = new();
     private readonly DictationHud hud = new();
+    private readonly RightModifierHotkey rightHotkey;
     private readonly System.Windows.Forms.Timer timer = new() { Interval = 30 };
     private readonly CancellationTokenSource lifetime = new();
     private readonly MMDeviceEnumerator devices = new();
     private Preferences preferences = new();
     private Recording? recording;
     private bool registered;
+    private int hotkeyId;
+    private bool choosingHotkey;
     private bool stopping;
     private bool busy;
     private bool exiting;
     private bool cancelRecording;
+    private Keys pendingHotkey;
     private Keys recordingKey;
     private static string SettingsFile => Path.Combine(Whisper.Data, "settings.json");
 
     public ListenTypeWindow()
     {
+        rightHotkey = new RightModifierHotkey(ActivateHotkey, ReleaseRightHotkey);
         Text = "ListenType";
         Icon = LoadIcon("ListenType");
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -90,12 +100,20 @@ internal sealed class ListenTypeWindow : Form
         model.Items.AddRange(Whisper.Models);
         language.Items.AddRange(["ru", "en", "auto"]);
         accelerator.Items.AddRange(["Авто (NVIDIA CUDA)", "Только CPU"]);
-        key.Items.AddRange([Keys.F6, Keys.F7, Keys.F8, Keys.F9, Keys.F10, Keys.F11, Keys.F12]);
+        Keys[] shortcuts = [Keys.F6, Keys.F7, Keys.F8, Keys.F9, Keys.F10, Keys.F11,
+            Keys.RControlKey, Keys.RMenu, DictationHotkey.RightCtrlAlt,
+            Keys.Control | Keys.Alt | Keys.F8, Keys.Control | Keys.Shift | Keys.F8];
+        foreach (Keys shortcut in shortcuts) key.Items.Add(new DictationHotkey(shortcut));
+        key.Items.Add(DictationHotkey.CustomChoice);
         AddRow(layout, "Модель Whisper", model);
         AddRow(layout, "", download);
+        AddRow(layout, "", downloadProgress);
+        AddRow(layout, "Загрузка модели", modelLoad);
+        AddRow(layout, "", modelLoadProgress);
         AddRow(layout, "Язык", language);
         AddRow(layout, "Ускорение", accelerator);
         AddRow(layout, "Распознавание", backend);
+        AddRow(layout, "", backendProgress);
         AddRow(layout, "Микрофон", microphone);
         AddRow(layout, "Горячая клавиша", key);
         foreach (var control in new Control[] { toggle, clean, sound, startup })
@@ -116,8 +134,10 @@ internal sealed class ListenTypeWindow : Form
 
         model.SelectedItem = Whisper.Models.Contains(preferences.Model) ? preferences.Model : "base";
         language.SelectedItem = language.Items.Contains(preferences.Language) ? preferences.Language : "ru";
-        key.SelectedItem = key.Items.Contains(preferences.Key) ? preferences.Key : Keys.F8;
-        preferences = preferences with { Model = (string)model.SelectedItem, Language = (string)language.SelectedItem, Key = (Keys)key.SelectedItem };
+        Keys initialKey = preferences.Key;
+        if (!DictationHotkey.IsRightModifier(initialKey) && !DictationHotkey.CanRegister(initialKey)) initialKey = Keys.F8;
+        SelectHotkey(initialKey);
+        preferences = preferences with { Model = (string)model.SelectedItem, Language = (string)language.SelectedItem, Key = initialKey };
         accelerator.SelectedIndex = preferences.CpuOnly ? 1 : 0;
         toggle.Checked = preferences.Toggle;
         clean.Checked = preferences.Clean;
@@ -125,13 +145,20 @@ internal sealed class ListenTypeWindow : Form
         RefreshMicrophones(preferences.Microphone);
         UpdateDownloadButton();
         model.SelectedIndexChanged += (_, _) => UpdateDownloadButton();
+        key.SelectionChangeCommitted += (_, _) =>
+        {
+            if (key.SelectedItem is string) ChooseCustomHotkey();
+        };
+        key.SelectedIndexChanged += (_, _) =>
+        {
+            if (key.SelectedItem is DictationHotkey shortcut) pendingHotkey = shortcut.Value;
+        };
         save.Click += (_, _) => SavePreferences();
         download.Click += async (_, _) => await DownloadAsync();
 
         Shown += (_, _) =>
         {
-            registered = Native.Register(Handle, preferences.Key);
-            if (!registered) ShowStatus($"Клавиша {preferences.Key} занята. Выберите другую.");
+            if (!TryRegisterShortcut(preferences.Key, preferences.Toggle)) ShowHotkeyUnavailable(preferences.Key);
             else if (File.Exists(Whisper.ModelFile(preferences.Model)) && status.Text.Length == 0) Hide();
             PrepareModel();
         };
@@ -143,6 +170,7 @@ internal sealed class ListenTypeWindow : Form
         };
         timer.Tick += (_, _) =>
         {
+            hud.HideIfTargetChanged();
             if (recording is null || stopping) return;
             hud.SetLevel(recording.Level);
             if (Native.IsDown(Keys.Escape))
@@ -150,7 +178,7 @@ internal sealed class ListenTypeWindow : Form
                 cancelRecording = true;
                 StopRecording();
             }
-            else if (!preferences.Toggle && !Native.IsDown(recordingKey)) StopRecording();
+            else if (!preferences.Toggle && !DictationHotkey.IsHeld(recordingKey)) StopRecording();
         };
     }
 
@@ -172,13 +200,12 @@ internal sealed class ListenTypeWindow : Form
         preparationCancellation?.Cancel();
         if (!File.Exists(Whisper.ModelFile(preferences.Model)))
         {
-            backend.Text = "Модель не загружена";
+            ClearPreparation("Модель не загружена");
             return;
         }
 
         var job = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         preparationCancellation = job;
-        backend.Text = "Загрузка модели…";
         preparation = PrepareModelAsync(preferences, job);
     }
 
@@ -186,15 +213,17 @@ internal sealed class ListenTypeWindow : Form
     {
         try
         {
-            string device = await engine.PrepareAsync(settings.Model, !settings.CpuOnly, job.Token);
-            if (!job.IsCancellationRequested) ShowBackend(device);
+            await engine.PrepareAsync(settings.Model, !settings.CpuOnly, progress =>
+            {
+                if (!job.IsCancellationRequested) ShowPreparation(settings.Model, progress);
+            }, job.Token);
         }
         catch (OperationCanceledException) when (job.IsCancellationRequested) { }
         catch (Exception error)
         {
             if (!exiting && !job.IsCancellationRequested)
             {
-                backend.Text = "Ошибка загрузки модели";
+                ClearPreparation("Ошибка загрузки модели");
                 Notify(error.Message);
             }
         }
@@ -205,13 +234,67 @@ internal sealed class ListenTypeWindow : Form
         }
     }
 
-    private void ShowBackend(string device)
+    private void ShowPreparation(string name, WhisperProgress progress)
     {
-        backend.Text = device;
-        tray.Text = $"ListenType · {device}";
+        switch (progress.Stage)
+        {
+            case WhisperStage.DetectingCuda:
+            case WhisperStage.StartingCpu:
+            case WhisperStage.CudaUnavailable:
+                modelLoad.Text = $"Ожидание загрузки {name}…";
+                backend.Text = progress.Stage switch
+                {
+                    WhisperStage.DetectingCuda => "Поиск GPU NVIDIA…",
+                    WhisperStage.CudaUnavailable => "CUDA недоступна · переход на CPU…",
+                    _ => "Подготовка CPU…"
+                };
+                break;
+            case WhisperStage.ReadingModel:
+                modelLoad.Text = $"Загрузка {name} · {progress.Percent}%";
+                modelLoadProgress.Value = progress.Percent;
+                if (progress.Cuda) backend.Text = "GPU NVIDIA обнаружен";
+                break;
+            case WhisperStage.InitializingCuda:
+            case WhisperStage.InitializingCpu:
+                modelLoad.Text = $"Файл модели {name} прочитан";
+                if (progress.Stage == WhisperStage.InitializingCuda) backend.Text = "Инициализация CUDA…";
+                break;
+            case WhisperStage.WarmingCuda:
+                modelLoad.Text = $"Модель {name} загружена";
+                backend.Text = "Пробное вычисление CUDA…";
+                break;
+            case WhisperStage.Ready:
+                modelLoad.Text = $"Модель {name} загружена";
+                backend.Text = progress.Device;
+                break;
+        }
+
+        bool reading = progress.Stage == WhisperStage.ReadingModel;
+        bool ready = progress.Stage == WhisperStage.Ready;
+        modelLoadProgress.Visible = reading;
+        backendProgress.Visible = !reading && !ready;
+        preparationMessage = ready ? null : reading ? modelLoad.Text : backend.Text;
+        tray.Text = $"ListenType · {preparationMessage ?? backend.Text}";
+        hud.SetProcessingCaption(preparationMessage ?? "Распознавание…");
+    }
+
+    private void ClearPreparation(string message)
+    {
+        preparationMessage = null;
+        modelLoad.Text = message;
+        backend.Text = "—";
+        modelLoadProgress.Visible = false;
+        backendProgress.Visible = false;
+        tray.Text = $"ListenType · {message}";
+        hud.SetProcessingCaption(message);
     }
 
     private static ComboBox Choice() => new() { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
+
+    private static ProgressBar ProgressIndicator(ProgressBarStyle style = ProgressBarStyle.Marquee) => new()
+    {
+        Dock = DockStyle.Fill, Height = 8, Style = style, Visible = false
+    };
 
     private static void AddRow(TableLayoutPanel panel, string label, Control control)
     {
@@ -249,22 +332,61 @@ internal sealed class ListenTypeWindow : Form
         Activate();
     }
 
+    private void SelectHotkey(Keys value)
+    {
+        var shortcut = new DictationHotkey(value);
+        if (!key.Items.Contains(shortcut)) key.Items.Insert(key.Items.Count - 1, shortcut);
+        key.SelectedItem = shortcut;
+        pendingHotkey = value;
+    }
+
+    private void ChooseCustomHotkey()
+    {
+        Keys initial = DictationHotkey.CanRegister(pendingHotkey) ? pendingHotkey : Keys.Control | Keys.Shift | Keys.F8;
+        choosingHotkey = true;
+        try
+        {
+            using var picker = new HotkeyPicker(initial);
+            SelectHotkey(picker.ShowDialog(this) == DialogResult.OK ? picker.Shortcut : pendingHotkey);
+        }
+        finally { choosingHotkey = false; }
+    }
+
+    private bool TryRegisterShortcut(Keys shortcut, bool toggleMode)
+    {
+        bool wasRightModifier = registered && DictationHotkey.IsRightModifier(preferences.Key);
+        if (DictationHotkey.IsRightModifier(shortcut))
+        {
+            if (!wasRightModifier && !Native.WatchKeyboard(Handle)) return false;
+            if (registered && !wasRightModifier) Native.Unregister(Handle, hotkeyId);
+        }
+        else if (!registered || shortcut != preferences.Key)
+        {
+            int nextId = hotkeyId == 1 ? 2 : 1;
+            if (!Native.Register(Handle, nextId, shortcut)) return false;
+            if (wasRightModifier) Native.StopWatchingKeyboard();
+            else if (registered) Native.Unregister(Handle, hotkeyId);
+            hotkeyId = nextId;
+        }
+
+        rightHotkey.Configure(shortcut, toggleMode);
+        return registered = true;
+    }
+
+    private void ShowHotkeyUnavailable(Keys shortcut) => ShowStatus(
+        DictationHotkey.IsRightModifier(shortcut)
+            ? $"Не удалось включить «{new DictationHotkey(shortcut)}». Выберите другую клавишу."
+            : $"Сочетание «{new DictationHotkey(shortcut)}» недоступно в Windows. Выберите другое.");
+
     private void SavePreferences()
     {
         if (busy) { ShowStatus("Дождитесь окончания диктовки."); return; }
         var updated = new Preferences((string)model.SelectedItem!, (string)language.SelectedItem!,
-            ((Microphone)microphone.SelectedItem!).Id, (Keys)key.SelectedItem!, toggle.Checked, clean.Checked, sound.Checked, accelerator.SelectedIndex == 1);
-        Keys previousKey = preferences.Key;
-        if (!registered || updated.Key != previousKey)
+            ((Microphone)microphone.SelectedItem!).Id, pendingHotkey, toggle.Checked, clean.Checked, sound.Checked, accelerator.SelectedIndex == 1);
+        if (!TryRegisterShortcut(updated.Key, updated.Toggle))
         {
-            if (registered) Native.Unregister(Handle);
-            registered = Native.Register(Handle, updated.Key);
-            if (!registered)
-            {
-                registered = Native.Register(Handle, previousKey);
-                ShowStatus($"Клавиша {updated.Key} занята. Выберите другую.");
-                return;
-            }
+            ShowHotkeyUnavailable(updated.Key);
+            return;
         }
         bool reload = preferences.Model != updated.Model || preferences.CpuOnly != updated.CpuOnly;
         preferences = updated;
@@ -278,7 +400,7 @@ internal sealed class ListenTypeWindow : Form
             if (startup.Checked) run.SetValue("ListenType", $"\"{Application.ExecutablePath}\"");
             else run.DeleteValue("ListenType", false);
             ShowStatus(File.Exists(Whisper.ModelFile(preferences.Model))
-                ? $"Настройки сохранены. Клавиша диктовки {preferences.Key}."
+                ? $"Настройки сохранены. Горячая клавиша — {new DictationHotkey(preferences.Key)}."
                 : "Настройки сохранены. Скачайте выбранную модель.");
         }
         catch (Exception error) { ShowStatus($"Не удалось сохранить настройки. {error.Message}"); }
@@ -301,13 +423,19 @@ internal sealed class ListenTypeWindow : Form
         using var job = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         downloadCancellation = job;
         UpdateDownloadButton();
+        downloadProgress.Style = ProgressBarStyle.Marquee;
+        downloadProgress.Visible = true;
         ShowStatus($"Скачивается модель {selected}…");
         try
         {
             downloadFinished = Whisper.DownloadAsync(selected, new Progress<int>(percent =>
             {
                 if (downloadCancellation == job && !exiting)
+                {
+                    downloadProgress.Style = ProgressBarStyle.Continuous;
+                    downloadProgress.Value = percent;
                     ShowStatus($"Скачивается модель {selected} · {percent}%");
+                }
             }), job.Token);
             await downloadFinished;
             if (!exiting)
@@ -325,18 +453,40 @@ internal sealed class ListenTypeWindow : Form
         finally
         {
             downloadCancellation = null;
-            if (!exiting) UpdateDownloadButton();
+            if (!exiting)
+            {
+                downloadProgress.Visible = false;
+                UpdateDownloadButton();
+            }
         }
     }
 
     protected override void WndProc(ref Message message)
     {
-        if (message.Msg == Native.HotKeyMessage && message.WParam == 1 && !exiting)
+        if (registered && !exiting)
         {
-            if (!busy) _ = DictateAsync();
-            else if (recording is not null && preferences.Toggle) StopRecording();
+            bool rightModifier = DictationHotkey.IsRightModifier(preferences.Key);
+            if (!rightModifier && message.Msg == Native.HotKeyMessage && message.WParam == hotkeyId)
+                ActivateHotkey();
+            else if (rightModifier && message.Msg == Native.RawInputMessage &&
+                Native.TryReadKeyboard(message.LParam, out Keys pressed, out bool down))
+                rightHotkey.HandleKey(pressed, down);
         }
         base.WndProc(ref message);
+    }
+
+    private void ActivateHotkey()
+    {
+        if (exiting || choosingHotkey) return;
+        if (!busy) _ = DictateAsync();
+        else if (recording is not null && preferences.Toggle) StopRecording();
+    }
+
+    private void ReleaseRightHotkey(bool cancel)
+    {
+        if (recording is null || stopping) return;
+        cancelRecording = cancel;
+        StopRecording();
     }
 
     private void StopRecording()
@@ -371,30 +521,40 @@ internal sealed class ListenTypeWindow : Form
             session.Start();
             recording = session;
             tray.Icon = trayRecording;
-            var area = Screen.FromHandle(target).WorkingArea;
-            hud.Display("Запись · Esc отменяет", area, showLevel: true);
+            hud.Display("Запись · Esc отменяет", target, showLevel: true);
             if (settings.Sound) System.Media.SystemSounds.Beep.Play();
             timer.Start();
             await session.Completion;
-            timer.Stop();
             recording = null;
             if (cancelRecording || exiting) return;
             float[] samples = session.ToSamples();
             if (samples.Length == 0) return;
             tray.Icon = trayProcessing;
-            hud.Display("Распознавание…", area, showLevel: false);
-            var (text, device) = await engine.TranscribeAsync(samples, settings.Model, settings.Language, settings.Clean, !settings.CpuOnly, lifetime.Token);
+            hud.Display(preparationMessage ?? "Распознавание…", target, showLevel: false);
+            string text = await engine.TranscribeAsync(samples, settings.Model, settings.Language, settings.Clean, !settings.CpuOnly,
+                progress => { if (!exiting) ShowPreparation(settings.Model, progress); }, lifetime.Token);
             if (exiting) return;
-            ShowBackend(device);
             if (text.Length == 0) { Notify("Речь не распознана."); return; }
             recent.Enqueue(text);
             if (recent.Count > 10) recent.Dequeue();
             RefreshHistory();
+            if (DictationHotkey.IsRightModifier(settings.Key) || (settings.Key & Keys.Modifiers) != 0)
+            {
+                for (int attempt = 0; attempt < 30 && Native.ModifierDown; attempt++)
+                    await Task.Delay(25, lifetime.Token);
+            }
             if (!Native.Insert(target, text)) Notify("Текст доступен в меню «Последние диктовки».");
             if (settings.Sound) System.Media.SystemSounds.Asterisk.Play();
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
-        catch (Exception error) { if (!exiting) Notify($"Ошибка диктовки. {error.Message}"); }
+        catch (Exception error)
+        {
+            if (!exiting)
+            {
+                if (preparationMessage is not null) ClearPreparation("Ошибка загрузки модели");
+                Notify($"Ошибка диктовки. {error.Message}");
+            }
+        }
         finally
         {
             timer.Stop();
@@ -427,7 +587,8 @@ internal sealed class ListenTypeWindow : Form
     private void Notify(string message)
     {
         ShowStatus(message);
-        if (!Visible) tray.ShowBalloonTip(3500, "ListenType", message, ToolTipIcon.Info);
+        if (!Visible && !Native.IsFullscreen(Native.GetForegroundWindow()))
+            tray.ShowBalloonTip(3500, "ListenType", message, ToolTipIcon.Info);
     }
 
     private void ShowStatus(string message) => status.Text = message;
@@ -453,7 +614,12 @@ internal sealed class ListenTypeWindow : Form
     {
         if (disposing)
         {
-            if (registered && IsHandleCreated) Native.Unregister(Handle);
+            if (registered && IsHandleCreated)
+            {
+                if (DictationHotkey.IsRightModifier(preferences.Key)) Native.StopWatchingKeyboard();
+                else Native.Unregister(Handle, hotkeyId);
+            }
+            rightHotkey.Dispose();
             tray.Visible = false;
             tray.ContextMenuStrip?.Dispose();
             tray.Dispose();
@@ -476,7 +642,18 @@ internal sealed class DictationHud : Form
 {
     private readonly Label caption = new() { AutoSize = false, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, ForeColor = Color.White };
     private readonly ProgressBar level = new() { Dock = DockStyle.Bottom, Height = 5 };
+    private IntPtr targetWindow;
     public void SetLevel(int value) => level.Value = Math.Clamp(value, 0, 100);
+
+    public void HideIfTargetChanged()
+    {
+        if (Visible && targetWindow != Native.GetForegroundWindow()) Hide();
+    }
+
+    public void SetProcessingCaption(string message)
+    {
+        if (Visible && !level.Visible) caption.Text = message;
+    }
 
     public DictationHud()
     {
@@ -501,8 +678,16 @@ internal sealed class DictationHud : Form
         }
     }
 
-    public void Display(string message, Rectangle area, bool showLevel)
+    public void Display(string message, IntPtr target, bool showLevel)
     {
+        if (target == IntPtr.Zero || Native.GetForegroundWindow() != target || Native.IsFullscreen(target))
+        {
+            Hide();
+            return;
+        }
+
+        targetWindow = target;
+        var area = Screen.FromHandle(target).WorkingArea;
         caption.Text = message;
         level.Visible = showLevel;
         SetLevel(0);

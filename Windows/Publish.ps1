@@ -5,11 +5,17 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$build = Join-Path $root 'build'
-$cache = Join-Path $build 'whisper-downloads'
-$zipName = if ($CpuOnly) { 'ListenType-windows-x64.zip' } else { 'ListenType-windows-x64-cuda.zip' }
-$zip = Join-Path $build $zipName
-$temp = Join-Path ([System.IO.Path]::GetTempPath()) ("ListenType-" + [guid]::NewGuid())
+$build = (New-Item -ItemType Directory -Force -Path (Join-Path $root 'build')).FullName
+$work = (New-Item -ItemType Directory -Force -Path (Join-Path $root '.build/windows')).FullName
+$destination = Join-Path $build 'ListenType'
+$launcher = Join-Path $destination 'ListenType.exe'
+if (Get-Process -Name ListenType -ErrorAction SilentlyContinue | Where-Object Path -eq $launcher) {
+    throw "Close ListenType before updating $destination"
+}
+$cache = Join-Path $work 'whisper-downloads'
+$temp = Join-Path $work ("publish-" + [guid]::NewGuid())
+$previous = Join-Path $temp 'previous'
+$installed = $false
 $source = Join-Path $PSScriptRoot 'Whisper'
 $vendor = Join-Path $root 'Vendor/whisper.cpp'
 $upstream = 'https://github.com/ggml-org/whisper.cpp/releases/download/b4938'
@@ -98,12 +104,37 @@ try {
     Copy-Item (Join-Path $vendor 'LICENSE') -Destination (Join-Path $engine 'LICENSE')
     Copy-Item (Join-Path $root 'LICENSE') -Destination $publish
     Copy-Item (Join-Path $PSScriptRoot 'README.md'), (Join-Path $PSScriptRoot 'NAudio-LICENSE.txt') -Destination $publish
-    $stagedZip = Join-Path $temp $zipName
-    Write-Host "Creating $zipName"
-    [System.IO.Compression.ZipFile]::CreateFromDirectory($publish, $stagedZip, [System.IO.Compression.CompressionLevel]::Fastest, $true)
-    Move-Item -Force $stagedZip -Destination $zip
-    Write-Output $zip
+
+    $staged = (Resolve-Path -LiteralPath $publish).Path
+    if ($staged -ne $publish -or (Split-Path -Parent $staged) -ne $temp) {
+        throw "Unexpected publish directory: $staged"
+    }
+    if (Test-Path -LiteralPath $destination) {
+        $current = Get-Item -LiteralPath $destination
+        if ($current.FullName -ne $destination -or !$current.PSIsContainer -or
+            ($current.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+            throw "Unexpected build directory: $destination"
+        }
+        [System.IO.Directory]::Move($current.FullName, $previous)
+    }
+    try {
+        [System.IO.Directory]::Move($staged, $destination)
+        $installed = $true
+    }
+    catch {
+        if (Test-Path -LiteralPath $previous) {
+            [System.IO.Directory]::Move($previous, $destination)
+        }
+        throw
+    }
+    Write-Output $launcher
 }
 finally {
-    Remove-Item -LiteralPath $temp -Recurse -Force
+    if ($installed -or !(Test-Path -LiteralPath $previous)) {
+        $resolved = (Resolve-Path -LiteralPath $temp).Path
+        if ($resolved -ne $temp -or (Split-Path -Parent $resolved) -ne $work) {
+            throw "Unexpected temporary directory: $resolved"
+        }
+        Remove-Item -LiteralPath $resolved -Recurse -Force
+    }
 }
