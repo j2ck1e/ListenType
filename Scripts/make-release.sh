@@ -3,7 +3,7 @@
 # Pass --with-model to embed ggml-small.bin inside the app bundle.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-0.5.0}"
+VERSION="${VERSION:-0.5.1}"
 WITH_MODEL=0
 
 for arg in "$@"; do
