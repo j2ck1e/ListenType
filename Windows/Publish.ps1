@@ -81,7 +81,7 @@ try {
         & $compiler -O2 -std=c++17 -static -municode "-I$whisperHeader" "-I$ggmlHeader" $nativeSource (Join-Path $temp 'ggml.lib') (Join-Path $temp 'ggml-base.lib') (Join-Path $temp 'whisper.lib') -o $nativeApp
         if ($LASTEXITCODE -ne 0) { throw "clang++ whisper worker failed ($LASTEXITCODE)" }
 
-        & $compiler -O2 -std=c++17 -static -municode "-I$tinyasrHeader" $tinyasrSource $tinyasrLib -lws2_32 -luserenv -lbcrypt -lntdll -ladvapi32 -o $tinyasrApp
+        & $compiler -O2 -std=c++17 -static -municode "-I$tinyasrHeader" $tinyasrSource $tinyasrLib -lws2_32 -luserenv -lbcrypt -lntdll -ladvapi32 -lsynchronization -o $tinyasrApp
         if ($LASTEXITCODE -ne 0) { throw "clang++ tinyasr worker failed ($LASTEXITCODE)" }
     }
     else {
@@ -103,7 +103,7 @@ try {
         cl.exe /nologo /O2 /EHsc /MT /std:c++17 "/I$whisperHeader" "/I$ggmlHeader" "/Fo:$(Join-Path $temp 'worker.obj')" "/Fe:$nativeApp" $nativeSource (Join-Path $temp 'ggml.lib') (Join-Path $temp 'ggml-base.lib') (Join-Path $temp 'whisper.lib')
         if ($LASTEXITCODE -ne 0) { throw "cl.exe whisper worker failed ($LASTEXITCODE)" }
 
-        cl.exe /nologo /O2 /EHsc /MT /std:c++17 "/I$tinyasrHeader" "/Fo:$(Join-Path $temp 'tinyasr_worker.obj')" "/Fe:$tinyasrApp" $tinyasrSource $tinyasrLib ws2_32.lib userenv.lib bcrypt.lib ntdll.lib advapi32.lib
+        cl.exe /nologo /O2 /EHsc /MT /std:c++17 "/I$tinyasrHeader" "/Fo:$(Join-Path $temp 'tinyasr_worker.obj')" "/Fe:$tinyasrApp" $tinyasrSource $tinyasrLib ws2_32.lib userenv.lib bcrypt.lib ntdll.lib advapi32.lib synchronization.lib
         if ($LASTEXITCODE -ne 0) { throw "cl.exe tinyasr worker failed ($LASTEXITCODE)" }
     }
 

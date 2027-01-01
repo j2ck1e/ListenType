@@ -43,8 +43,9 @@ final class AudioRecorderTests: XCTestCase {
         let srcRate = 48_000.0
         let count = Int(srcRate * durationSeconds)
         // 440 Hz sine wave
-        let input = (0..<count).map { i in
-            sin(Float(i) * 2.0 * .pi * 440.0 / Float(srcRate)) * 0.5
+        let step: Float = 2.0 * Float.pi * 440.0 / Float(srcRate)
+        let input: [Float] = (0..<count).map { i -> Float in
+            sin(Float(i) * step) * 0.5
         }
 
         let output = AudioRecorder.resampleTo16kMono(samples: input, srcRate: srcRate, srcChannels: 1)
@@ -57,8 +58,9 @@ final class AudioRecorderTests: XCTestCase {
         let srcRate = 48_000.0
         let frames = 48_000
         var interleaved = [Float](repeating: 0, count: frames * 2)
+        let step: Float = 2.0 * Float.pi * 440.0 / Float(srcRate)
         for i in 0..<frames {
-            let v = sin(Float(i) * 2.0 * .pi * 440.0 / Float(srcRate)) * 0.5
+            let v: Float = sin(Float(i) * step) * 0.5
             interleaved[i * 2] = v
             interleaved[i * 2 + 1] = v
         }
