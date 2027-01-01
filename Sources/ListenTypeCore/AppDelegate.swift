@@ -42,7 +42,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
 
         Task.detached(priority: .utility) { [weak self] in
-            await self?.loadModelInBackground()
+            await self?.loadModelInBackground(allowFallback: true, openSettingsIfMissing: true)
         }
 
         log.info("launched; accessibility=\(AXIsProcessTrusted())")
@@ -165,7 +165,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             .removeDuplicates()
             .sink { [weak self] _ in
                 Task.detached(priority: .userInitiated) { [weak self] in
-                    await self?.loadModelInBackground()
+                    await self?.loadModelInBackground(allowFallback: false, openSettingsIfMissing: false)
                 }
             }
     }
@@ -196,17 +196,31 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     // MARK: - Pipeline
 
-    private func loadModelInBackground() async {
-        let modelURL = await MainActor.run {
-            Transcriber.resolveModelURL(preferred: settings.selectedModel)
+    private func loadModelInBackground(allowFallback: Bool = false, openSettingsIfMissing: Bool = false) async {
+        let preferred = await MainActor.run { settings.selectedModel }
+        guard let target = Transcriber.resolveAvailableModel(preferred: preferred, allowFallback: allowFallback) else {
+            Transcriber.shared.unloadModel()
+            await MainActor.run {
+                self.updateStatusIcon()
+                self.hud.show(.error("Модель не найдена — скачай её в Настройках"), autoHideAfter: 6)
+                if openSettingsIfMissing {
+                    self.openSettings()
+                }
+            }
+            return
         }
+
+        if target != preferred {
+            await MainActor.run { settings.selectedModel = target }
+        }
+
         do {
-            try Transcriber.shared.loadModel(path: modelURL.path)
+            try Transcriber.shared.loadModel(target)
             await MainActor.run { self.updateStatusIcon() }
         } catch {
             log.error("model load failed: \(error.localizedDescription, privacy: .public)")
             await MainActor.run {
-                self.hud.show(.error("Модель не найдена — скачай её в Настройках"), autoHideAfter: 8)
+                self.hud.show(.error(error.localizedDescription), autoHideAfter: 8)
             }
         }
     }
@@ -215,11 +229,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         hud.show(.processing)
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
-            let modelURL = await MainActor.run {
-                Transcriber.resolveModelURL(preferred: self.settings.selectedModel)
-            }
+            let preferred = await MainActor.run { self.settings.selectedModel }
             do {
-                try Transcriber.shared.loadModel(path: modelURL.path)
+                try Transcriber.shared.loadModel(preferred)
                 await MainActor.run { self.hud.show(.done, autoHideAfter: 1.5) }
             } catch {
                 await MainActor.run { self.hud.show(.error(error.localizedDescription), autoHideAfter: 5) }
@@ -240,9 +252,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
         guard Transcriber.shared.isLoaded else {
             hotKey.resetRecordingState()
-            hud.show(.error("Модель ещё загружается…"), autoHideAfter: 3)
-            Task.detached(priority: .userInitiated) { [weak self] in
-                await self?.loadModelInBackground()
+            if !settings.selectedModel.isAvailableLocally {
+                hud.show(.error("Скачай выбранную модель в Настройках"), autoHideAfter: 4)
+                openSettings()
+            } else {
+                hud.show(.error("Модель ещё загружается…"), autoHideAfter: 3)
+                Task.detached(priority: .userInitiated) { [weak self] in
+                    await self?.loadModelInBackground(allowFallback: false, openSettingsIfMissing: false)
+                }
             }
             return
         }
@@ -392,7 +409,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             return
         }
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 500, height: 640),
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 680),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false

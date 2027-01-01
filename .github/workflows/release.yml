@@ -1,0 +1,218 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version number without leading v (e.g. 0.5.0)'
+        required: false
+        default: '0.5.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build & Verify macOS (arm64)
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Resolve version
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${{ inputs.version || '0.5.0' }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Ensure CMake
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+
+      - name: Build whisper.cpp
+        run: ./Scripts/build-whisper.sh
+
+      - name: Build TinyASR
+        run: ./Scripts/build-tinyasr.sh
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Verify live TinyASR download, transcription, and deletion
+        env:
+          LISTENTYPE_LIVE_TINYASR_TEST: '1'
+          LISTENTYPE_LIVE_DELETE_TEST: '1'
+        run: swift test --filter TinyASRTests/testLiveTinyASRDownloadTranscribeAndDelete
+
+      - name: Package macOS release zip
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: ./Scripts/make-release.sh
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release
+          path: build/ListenType-*-macos-arm64.zip
+          if-no-files-found: error
+
+  build-windows:
+    name: Build & Verify Windows (x64 CUDA + TinyASR)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $v = $env:GITHUB_REF_NAME.TrimStart('v')
+          } else {
+            $v = '${{ inputs.version }}'
+            if (-not $v) { $v = '0.5.0' }
+          }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build Windows release zip
+        shell: pwsh
+        run: |
+          .\Windows\Publish.ps1 -Version "${{ steps.ver.outputs.version }}"
+
+      - name: Verify Windows TinyASR worker end-to-end
+        shell: pwsh
+        run: |
+          $zip = "build\ListenType-${{ steps.ver.outputs.version }}-windows-x64-cuda.zip"
+          $out = "$env:RUNNER_TEMP\verify-win"
+          Expand-Archive -Path $zip -DestinationPath $out -Force
+          $worker = Join-Path $out "ListenType\whisper\listentype-tinyasr.exe"
+          if (!(Test-Path $worker)) { throw "Missing $worker" }
+          $env:TINYASR_WORKER = $worker
+
+          @'
+          import gzip, os, struct, subprocess, urllib.request
+
+          model_dir = os.path.join(os.environ['RUNNER_TEMP'], 'tinyasr-models')
+          os.makedirs(model_dir, exist_ok=True)
+          base = 'https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models'
+          for gz_name, dst_name in [
+              ('en-ru-uk.tzf.gz', 'en-ru-uk.tzf'),
+              ('silero_vad.onnx.gz', 'silero_vad.onnx'),
+              ('tinylid.bin.gz', 'tinylid.bin'),
+          ]:
+              gz_path = os.path.join(model_dir, gz_name)
+              dst_path = os.path.join(model_dir, dst_name)
+              urllib.request.urlretrieve(f'{base}/{gz_name}', gz_path)
+              with gzip.open(gz_path, 'rb') as src, open(dst_path, 'wb') as dst:
+                  dst.write(src.read())
+
+          with open('Vendor/whisper.cpp/samples/jfk.wav', 'rb') as f:
+              raw = f.read()[44:]
+          samples = [s / 32768.0 for (s,) in struct.iter_unpack('<h', raw)]
+
+          worker = os.environ['TINYASR_WORKER']
+          proc = subprocess.Popen([worker, model_dir, '4'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+          def read_reply():
+              hdr = proc.stdout.read(4)
+              assert len(hdr) == 4, 'Worker failed: ' + proc.stderr.read().decode('utf-8', 'replace')
+              (n,) = struct.unpack('<I', hdr)
+              return proc.stdout.read(n).decode('utf-8')
+
+          backend = read_reply()
+          print('Backend:', backend)
+          assert backend == 'TinyASR · CPU'
+          for code, lang in [(1, 'en'), (2, 'auto')]:
+              payload = struct.pack('<II', len(samples), code) + struct.pack(f'<{len(samples)}f', *samples)
+              proc.stdin.write(payload)
+              proc.stdin.flush()
+              text = read_reply()
+              print(f'[{lang}]:', text)
+              assert 'fellow americans' in text.lower(), f'Unexpected output: {text}'
+          proc.stdin.close()
+          assert proc.wait(timeout=10) == 0
+          print('Windows TinyASR verification PASSED!')
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "Windows TinyASR verification failed ($LASTEXITCODE)" }
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: build/ListenType-*-windows-x64-cuda.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-release
+          path: dist
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: dist
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          NOTES=$(cat <<'EOF'
+          ## Что нового
+
+          ### Telegram TinyASR (macOS и Windows)
+          - Добавлена поддержка компактной локальной модели **Telegram TinyASR** (`en-ru-uk.tzf` + Silero VAD + `tinylid`, ~39 МБ) с автоопределением языка (`ru`/`en`/`auto`)
+          - Скачивание и потоковая распаковка `.gz` прямо из окна настроек
+
+          ### Управление загруженными моделями
+          - Добавлена возможность удалять любые загруженные модели (TinyASR и Whisper) с отображением их размера на диске прямо в настройках приложения (на macOS и Windows)
+          - При удалении активной модели движок безопасно выгружает её из памяти
+
+          ### Сборки
+          - **macOS (Apple Silicon):** `ListenType-*-macos-arm64.zip`
+          - **Windows (x64, CUDA + CPU + TinyASR):** `ListenType-*-windows-x64-cuda.zip`
+          EOF
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "ListenType $TAG" --notes "$NOTES"
+          fi

@@ -23,6 +23,7 @@ struct SettingsView: View {
     @State private var loginError: String?
     @State private var inputDevices: [AudioInputDevice] = AudioDeviceManager.inputDevices()
     @State private var modelStatusRevision = 0
+    @State private var deleteError: String?
 
     var body: some View {
         ScrollView {
@@ -75,10 +76,18 @@ struct SettingsView: View {
 
                         modelActionRow
 
-                        Toggle("Убирать артефакты Whisper ([музыка], лишние пробелы)", isOn: $settings.postProcessingEnabled)
+                        downloadedModelsSection
+
+                        if let deleteError {
+                            Text(deleteError)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+
+                        Toggle("Убирать артефакты ([музыка], лишние пробелы)", isOn: $settings.postProcessingEnabled)
                             .tint(.green)
 
-                        Text("Распознавание выполняется локально на GPU (Metal). Интернет нужен только для однократного скачивания модели.")
+                        Text("Распознавание выполняется полностью локально (Whisper на Metal GPU или Telegram TinyASR на CPU). Интернет нужен только для скачивания модели.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -169,9 +178,10 @@ struct SettingsView: View {
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(width: 500, height: 640)
+        .frame(width: 520, height: 680)
         .onAppear {
             inputDevices = AudioDeviceManager.inputDevices()
+            modelStatusRevision += 1
         }
     }
 
@@ -180,25 +190,34 @@ struct SettingsView: View {
         let _ = modelStatusRevision
         let selected = settings.selectedModel
         if downloader.downloadingModel == selected {
-            HStack(spacing: 10) {
-                ProgressView(value: downloader.progress)
-                Text("\(Int(downloader.progress * 100))%")
-                    .font(.caption.monospacedDigit())
-                    .frame(width: 38, alignment: .trailing)
-                Button("Отмена") {
-                    downloader.cancel()
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 10) {
+                    ProgressView(value: downloader.progress)
+                    Text("\(Int(downloader.progress * 100))%")
+                        .font(.caption.monospacedDigit())
+                        .frame(width: 38, alignment: .trailing)
+                    Button("Отмена") {
+                        downloader.cancel()
+                    }
+                }
+                if !downloader.statusText.isEmpty {
+                    Text(downloader.statusText)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
             }
         } else if selected.isAvailableLocally {
             HStack {
-                Label("Модель готова к работе", systemImage: "checkmark.circle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.green)
+                Label(
+                    selected.formattedDownloadedSize.map { "Модель готова (\($0))" } ?? "Модель готова к работе",
+                    systemImage: "checkmark.circle.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(.green)
                 Spacer()
-                if selected.isDownloadedInSupport && selected != .small {
-                    Button("Удалить файл", role: .destructive) {
-                        try? downloader.deleteDownloaded(selected)
-                        modelStatusRevision += 1
+                if selected.isDownloadedInSupport {
+                    Button("Удалить", role: .destructive) {
+                        deleteModel(selected)
                     }
                     .font(.caption)
                 }
@@ -211,15 +230,17 @@ struct SettingsView: View {
                         .foregroundStyle(.orange)
                     Spacer()
                     Button("Скачать модель") {
+                        deleteError = nil
                         downloader.download(selected) { result in
                             modelStatusRevision += 1
-                            if case .success(let url) = result {
+                            if case .success = result {
                                 Task.detached(priority: .userInitiated) {
-                                    try? Transcriber.shared.loadModel(path: url.path)
+                                    try? Transcriber.shared.loadModel(selected)
                                 }
                             }
                         }
                     }
+                    .disabled(downloader.downloadingModel != nil)
                 }
                 if let err = downloader.errorMessage {
                     Text(err)
@@ -227,6 +248,55 @@ struct SettingsView: View {
                         .foregroundStyle(.red)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var downloadedModelsSection: some View {
+        let _ = modelStatusRevision
+        let downloaded = WhisperModel.downloadedModels()
+        if !downloaded.isEmpty {
+            Divider()
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Загруженные модели")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                ForEach(downloaded) { model in
+                    HStack(spacing: 8) {
+                        Image(systemName: model == settings.selectedModel ? "checkmark.circle.fill" : "internaldrive")
+                            .foregroundStyle(model == settings.selectedModel ? .green : .secondary)
+                            .font(.caption)
+                        Text(model.shortName)
+                            .font(.caption)
+                        if let size = model.formattedDownloadedSize {
+                            Text(size)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button(role: .destructive) {
+                            deleteModel(model)
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Удалить \(model.shortName)")
+                    }
+                }
+            }
+        }
+    }
+
+    private func deleteModel(_ model: WhisperModel) {
+        do {
+            if Transcriber.shared.loadedModel == model {
+                Transcriber.shared.unloadModel()
+            }
+            try downloader.deleteDownloaded(model)
+            deleteError = nil
+            modelStatusRevision += 1
+        } catch {
+            deleteError = "Не удалось удалить \(model.shortName): \(error.localizedDescription)"
         }
     }
 
@@ -262,10 +332,10 @@ struct SettingsView: View {
     }
 
     private var appVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.4.0"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.5.0"
     }
 
     private var buildNumber: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "3"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "4"
     }
 }

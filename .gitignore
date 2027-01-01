@@ -4,6 +4,8 @@
 build/
 Vendor/lib/
 Vendor/include/
+Vendor/tinyasr-include/
+Vendor/tinyasr/target/
 Models/
 *.bin
 .swiftpm/

@@ -5,15 +5,16 @@ import Foundation
 let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
 let vendorLib = "\(root)/Vendor/lib"
 
-func whisperArchive(_ name: String) -> String { "\(vendorLib)/\(name)" }
+func vendorArchive(_ name: String) -> String { "\(vendorLib)/\(name)" }
 
 var linkFlags: [LinkerSetting] = [
     .unsafeFlags([
-        whisperArchive("libwhisper.a"),
-        whisperArchive("libggml.a"),
-        whisperArchive("libggml-base.a"),
-        whisperArchive("libggml-cpu.a"),
-        whisperArchive("libggml-metal.a"),
+        vendorArchive("libwhisper.a"),
+        vendorArchive("libggml.a"),
+        vendorArchive("libggml-base.a"),
+        vendorArchive("libggml-cpu.a"),
+        vendorArchive("libggml-metal.a"),
+        vendorArchive("libtinyasr.a"),
     ]),
     .linkedFramework("Accelerate"),
     .linkedFramework("CoreAudio"),
@@ -21,6 +22,7 @@ var linkFlags: [LinkerSetting] = [
     .linkedFramework("Metal"),
     .linkedFramework("Foundation"),
     .linkedLibrary("c++"),
+    .linkedLibrary("z"),
 ]
 
 let package = Package(
@@ -31,9 +33,13 @@ let package = Package(
             name: "WhisperC",
             path: "Vendor/include"
         ),
+        .systemLibrary(
+            name: "TinyASRC",
+            path: "Vendor/tinyasr-include"
+        ),
         .target(
             name: "ListenTypeCore",
-            dependencies: ["WhisperC"],
+            dependencies: ["WhisperC", "TinyASRC"],
             path: "Sources/ListenTypeCore",
             linkerSettings: linkFlags
         ),

@@ -39,7 +39,9 @@ internal sealed class ListenTypeWindow : Form
     private readonly CheckBox sound = new() { Text = "Звуковой сигнал", AutoSize = true };
     private readonly CheckBox startup = new() { Text = "Запускать при входе в Windows", AutoSize = true };
     private readonly Button download = new() { Text = "Скачать модель", AutoSize = true };
-    private readonly Label status = new() { AutoSize = true, MaximumSize = new Size(480, 0) };
+    private readonly Button deleteModel = new() { Text = "Удалить модель", AutoSize = true };
+    private readonly Label downloadedSummary = new() { AutoSize = true, MaximumSize = new Size(360, 0), ForeColor = SystemColors.GrayText };
+    private readonly Label status = new() { AutoSize = true, MaximumSize = new Size(500, 0) };
     private readonly NotifyIcon tray;
     private readonly Icon trayLight = LoadIcon("TrayLight");
     private readonly Icon trayDark = LoadIcon("TrayDark");
@@ -65,20 +67,25 @@ internal sealed class ListenTypeWindow : Form
     private Keys recordingKey;
     private static string SettingsFile => Path.Combine(Whisper.Data, "settings.json");
 
+    private sealed record ModelChoice(string Id, string Label)
+    {
+        public override string ToString() => Label;
+    }
+
     public ListenTypeWindow()
     {
-        Text = "ListenType";
+        Text = "ListenType 0.5.0";
         Icon = LoadIcon("ListenType");
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(540, 500);
-        MinimumSize = new Size(460, 500);
+        ClientSize = new Size(580, 560);
+        MinimumSize = new Size(500, 540);
         StartPosition = FormStartPosition.CenterScreen;
 
         var menu = new ContextMenuStrip();
         menu.Items.Add("Настройки", null, (_, _) => OpenSettings());
         menu.Items.Add(history);
         menu.Items.Add("Выход", null, async (_, _) => await ExitAsync());
-        tray = new NotifyIcon { Text = Text, Icon = IdleIcon(), ContextMenuStrip = menu, Visible = true };
+        tray = new NotifyIcon { Text = "ListenType", Icon = IdleIcon(), ContextMenuStrip = menu, Visible = true };
         tray.DoubleClick += (_, _) => OpenSettings();
         RefreshHistory();
 
@@ -87,12 +94,19 @@ internal sealed class ListenTypeWindow : Form
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         Controls.Add(layout);
 
-        model.Items.AddRange(Whisper.Models);
+        foreach (string id in Whisper.Models)
+            model.Items.Add(new ModelChoice(id, Whisper.DisplayName(id)));
         language.Items.AddRange(["ru", "en", "auto"]);
         accelerator.Items.AddRange(["Авто (NVIDIA CUDA)", "Только CPU"]);
         key.Items.AddRange([Keys.F6, Keys.F7, Keys.F8, Keys.F9, Keys.F10, Keys.F11, Keys.F12]);
-        AddRow(layout, "Модель Whisper", model);
-        AddRow(layout, "", download);
+
+        var modelButtons = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, Margin = new Padding(0) };
+        modelButtons.Controls.Add(download);
+        modelButtons.Controls.Add(deleteModel);
+
+        AddRow(layout, "Модель", model);
+        AddRow(layout, "", modelButtons);
+        AddRow(layout, "Загружены", downloadedSummary);
         AddRow(layout, "Язык", language);
         AddRow(layout, "Ускорение", accelerator);
         AddRow(layout, "Распознавание", backend);
@@ -114,25 +128,27 @@ internal sealed class ListenTypeWindow : Form
         }
         catch (Exception error) { ShowStatus($"Не удалось загрузить настройки. {error.Message}"); }
 
-        model.SelectedItem = Whisper.Models.Contains(preferences.Model) ? preferences.Model : "base";
+        string initialModel = Whisper.Models.Contains(preferences.Model) ? preferences.Model : "base";
+        model.SelectedItem = model.Items.Cast<ModelChoice>().First(item => item.Id == initialModel);
         language.SelectedItem = language.Items.Contains(preferences.Language) ? preferences.Language : "ru";
         key.SelectedItem = key.Items.Contains(preferences.Key) ? preferences.Key : Keys.F8;
-        preferences = preferences with { Model = (string)model.SelectedItem, Language = (string)language.SelectedItem, Key = (Keys)key.SelectedItem };
+        preferences = preferences with { Model = SelectedModelId(), Language = (string)language.SelectedItem, Key = (Keys)key.SelectedItem };
         accelerator.SelectedIndex = preferences.CpuOnly ? 1 : 0;
         toggle.Checked = preferences.Toggle;
         clean.Checked = preferences.Clean;
         sound.Checked = preferences.Sound;
         RefreshMicrophones(preferences.Microphone);
-        UpdateDownloadButton();
-        model.SelectedIndexChanged += (_, _) => UpdateDownloadButton();
+        UpdateModelControls();
+        model.SelectedIndexChanged += (_, _) => UpdateModelControls();
         save.Click += (_, _) => SavePreferences();
         download.Click += async (_, _) => await DownloadAsync();
+        deleteModel.Click += async (_, _) => await DeleteModelAsync();
 
         Shown += (_, _) =>
         {
             registered = Native.Register(Handle, preferences.Key);
             if (!registered) ShowStatus($"Клавиша {preferences.Key} занята. Выберите другую.");
-            else if (File.Exists(Whisper.ModelFile(preferences.Model)) && status.Text.Length == 0) Hide();
+            else if (Whisper.IsModelDownloaded(preferences.Model) && status.Text.Length == 0) Hide();
             PrepareModel();
         };
         FormClosing += (_, args) =>
@@ -154,6 +170,8 @@ internal sealed class ListenTypeWindow : Form
         };
     }
 
+    private string SelectedModelId() => ((ModelChoice)model.SelectedItem!).Id;
+
     private static Icon LoadIcon(string name)
     {
         using var stream = typeof(ListenTypeWindow).Assembly.GetManifestResourceStream($"ListenType.Icons.{name}.ico");
@@ -170,9 +188,10 @@ internal sealed class ListenTypeWindow : Form
     private void PrepareModel()
     {
         preparationCancellation?.Cancel();
-        if (!File.Exists(Whisper.ModelFile(preferences.Model)))
+        if (!Whisper.IsModelDownloaded(preferences.Model))
         {
             backend.Text = "Модель не загружена";
+            tray.Text = "ListenType";
             return;
         }
 
@@ -244,6 +263,7 @@ internal sealed class ListenTypeWindow : Form
     private void OpenSettings()
     {
         RefreshMicrophones((microphone.SelectedItem as Microphone)?.Id ?? preferences.Microphone);
+        UpdateModelControls();
         Show();
         WindowState = FormWindowState.Normal;
         Activate();
@@ -252,7 +272,7 @@ internal sealed class ListenTypeWindow : Form
     private void SavePreferences()
     {
         if (busy) { ShowStatus("Дождитесь окончания диктовки."); return; }
-        var updated = new Preferences((string)model.SelectedItem!, (string)language.SelectedItem!,
+        var updated = new Preferences(SelectedModelId(), (string)language.SelectedItem!,
             ((Microphone)microphone.SelectedItem!).Id, (Keys)key.SelectedItem!, toggle.Checked, clean.Checked, sound.Checked, accelerator.SelectedIndex == 1);
         Keys previousKey = preferences.Key;
         if (!registered || updated.Key != previousKey)
@@ -277,18 +297,31 @@ internal sealed class ListenTypeWindow : Form
             using var run = Registry.CurrentUser.CreateSubKey(RunKey);
             if (startup.Checked) run.SetValue("ListenType", $"\"{Application.ExecutablePath}\"");
             else run.DeleteValue("ListenType", false);
-            ShowStatus(File.Exists(Whisper.ModelFile(preferences.Model))
+            ShowStatus(Whisper.IsModelDownloaded(preferences.Model)
                 ? $"Настройки сохранены. Клавиша диктовки {preferences.Key}."
                 : "Настройки сохранены. Скачайте выбранную модель.");
         }
         catch (Exception error) { ShowStatus($"Не удалось сохранить настройки. {error.Message}"); }
     }
 
-    private void UpdateDownloadButton()
+    private void UpdateModelControls()
     {
-        bool present = File.Exists(Whisper.ModelFile((string)model.SelectedItem!));
-        download.Text = present ? "Модель скачана" : "Скачать модель";
-        download.Enabled = !present && downloadCancellation is null;
+        string selected = SelectedModelId();
+        bool present = Whisper.IsModelDownloaded(selected);
+        bool downloading = downloadCancellation is not null;
+
+        download.Text = present
+            ? $"Скачана ({Whisper.FormatSize(Whisper.ModelSizeBytes(selected))})"
+            : "Скачать модель";
+        download.Enabled = !present && !downloading;
+        deleteModel.Enabled = present && !downloading && !busy;
+        accelerator.Enabled = !Whisper.IsTinyAsr(selected);
+
+        var installed = Whisper.Models
+            .Where(Whisper.IsModelDownloaded)
+            .Select(m => $"{Whisper.ShortName(m)} ({Whisper.FormatSize(Whisper.ModelSizeBytes(m))})")
+            .ToArray();
+        downloadedSummary.Text = installed.Length == 0 ? "Нет загруженных моделей" : string.Join(", ", installed);
     }
 
     private CancellationTokenSource? downloadCancellation;
@@ -297,17 +330,18 @@ internal sealed class ListenTypeWindow : Form
     private async Task DownloadAsync()
     {
         if (downloadCancellation is not null) return;
-        string selected = (string)model.SelectedItem!;
+        string selected = SelectedModelId();
+        string label = Whisper.ShortName(selected);
         using var job = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         downloadCancellation = job;
-        UpdateDownloadButton();
-        ShowStatus($"Скачивается модель {selected}…");
+        UpdateModelControls();
+        ShowStatus($"Скачивается модель {label}…");
         try
         {
             downloadFinished = Whisper.DownloadAsync(selected, new Progress<int>(percent =>
             {
                 if (downloadCancellation == job && !exiting)
-                    ShowStatus($"Скачивается модель {selected} · {percent}%");
+                    ShowStatus($"Скачивается модель {label} · {percent}%");
             }), job.Token);
             await downloadFinished;
             if (!exiting)
@@ -315,9 +349,9 @@ internal sealed class ListenTypeWindow : Form
                 if (selected == preferences.Model)
                 {
                     PrepareModel();
-                    ShowStatus($"Модель {selected} скачана.");
+                    ShowStatus($"Модель {label} скачана.");
                 }
-                else ShowStatus($"Модель {selected} скачана. Нажмите «Применить», чтобы выбрать её.");
+                else ShowStatus($"Модель {label} скачана. Нажмите «Применить», чтобы выбрать её.");
             }
         }
         catch (OperationCanceledException) when (job.IsCancellationRequested) { }
@@ -325,7 +359,43 @@ internal sealed class ListenTypeWindow : Form
         finally
         {
             downloadCancellation = null;
-            if (!exiting) UpdateDownloadButton();
+            if (!exiting) UpdateModelControls();
+        }
+    }
+
+    private async Task DeleteModelAsync()
+    {
+        if (busy || downloadCancellation is not null)
+        {
+            ShowStatus("Дождитесь окончания текущей операции.");
+            return;
+        }
+        string selected = SelectedModelId();
+        if (!Whisper.IsModelDownloaded(selected)) return;
+        string label = Whisper.ShortName(selected);
+
+        deleteModel.Enabled = false;
+        download.Enabled = false;
+        try
+        {
+            if (selected == preferences.Model)
+            {
+                preparationCancellation?.Cancel();
+                try { await preparation; } catch { }
+                await engine.UnloadAsync();
+                backend.Text = "Модель не загружена";
+                tray.Text = "ListenType";
+            }
+            Whisper.DeleteModel(selected);
+            ShowStatus($"Модель {label} удалена.");
+        }
+        catch (Exception error)
+        {
+            ShowStatus($"Не удалось удалить модель {label}. {error.Message}");
+        }
+        finally
+        {
+            if (!exiting) UpdateModelControls();
         }
     }
 
@@ -351,13 +421,14 @@ internal sealed class ListenTypeWindow : Form
     private async Task DictateAsync()
     {
         var settings = preferences;
-        if (!File.Exists(Whisper.ModelFile(settings.Model)))
+        if (!Whisper.IsModelDownloaded(settings.Model))
         {
-            Notify("Скачайте выбранную модель Whisper в настройках.");
+            Notify("Скачайте выбранную модель в настройках.");
             return;
         }
         IntPtr target = Native.GetForegroundWindow();
         busy = true;
+        UpdateModelControls();
         dictationFinished = new(TaskCreationOptions.RunContinuationsAsynchronously);
         stopping = false;
         cancelRecording = false;
@@ -402,6 +473,7 @@ internal sealed class ListenTypeWindow : Form
             tray.Icon = IdleIcon();
             recording = null;
             busy = false;
+            if (!exiting) UpdateModelControls();
             dictationFinished.TrySetResult();
         }
     }
